@@ -12,19 +12,19 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
-    protected void onResume() {
+    public void onResume() {
         super.onResume();
         SankalpaWatchBridgePlugin.setAppResumed(true);
     }
 
     @Override
-    protected void onPause() {
+    public void onPause() {
         super.onPause();
         SankalpaWatchBridgePlugin.setAppResumed(false);
     }
 
     @Override
-    protected void onDestroy() {
+    public void onDestroy() {
         super.onDestroy();
         SankalpaWatchBridgePlugin.setAppResumed(false);
     }

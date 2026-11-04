@@ -6,23 +6,52 @@
 import {
   ActivityRecord,
   ConsumptionRecord,
+  IdempotencyReceipt,
   LedgerTransaction,
   PointsEngineSettings,
   UserPreferences,
 } from '../types';
 
 const DB_NAME = 'nasha_ledger_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export const STORES = {
   ACTIVITIES: 'activities',
   CONSUMPTIONS: 'consumptions',
   TRANSACTIONS: 'transactions',
   SETTINGS: 'settings',
+  IDEMPOTENCY_RECEIPTS: 'idempotency_receipts',
 } as const;
 
 let dbInstance: IDBDatabase | null = null;
 let isIndexedDBSupported = true;
+
+/**
+ * Reset database instance (useful for clean reconnections in tests or migrations)
+ */
+export function resetDBInstanceForTesting(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.close();
+    } catch {}
+    dbInstance = null;
+  }
+}
+
+function getGlobalIndexedDB(): IDBFactory | undefined {
+  if (typeof window !== 'undefined' && window.indexedDB) return window.indexedDB;
+  if (typeof globalThis !== 'undefined' && globalThis.indexedDB) return globalThis.indexedDB;
+  return undefined;
+}
+
+function getGlobalLocalStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+    if (typeof globalThis !== 'undefined' && (globalThis as any).localStorage) return (globalThis as any).localStorage;
+    if (typeof localStorage !== 'undefined') return localStorage;
+  } catch {}
+  return null;
+}
 
 /**
  * Initializes and opens the IndexedDB database.
@@ -30,17 +59,19 @@ let isIndexedDBSupported = true;
 export async function getDB(): Promise<IDBDatabase> {
   if (dbInstance) return dbInstance;
 
-  if (typeof window === 'undefined' || !window.indexedDB) {
+  const idb = getGlobalIndexedDB();
+  if (!idb) {
     isIndexedDBSupported = false;
     throw new Error('IndexedDB is not supported in this environment.');
   }
 
   return new Promise((resolve, reject) => {
     try {
-      const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+      const request = idb.open(DB_NAME, DB_VERSION);
 
       request.onupgradeneeded = (event) => {
         const db = (event.target as IDBOpenDBRequest).result;
+        const transaction = (event.target as IDBOpenDBRequest).transaction;
 
         if (!db.objectStoreNames.contains(STORES.ACTIVITIES)) {
           const actStore = db.createObjectStore(STORES.ACTIVITIES, { keyPath: 'id' });
@@ -54,15 +85,28 @@ export async function getDB(): Promise<IDBDatabase> {
           conStore.createIndex('category', 'category', { unique: false });
         }
 
+        let txStore: IDBObjectStore | null = null;
         if (!db.objectStoreNames.contains(STORES.TRANSACTIONS)) {
-          const txStore = db.createObjectStore(STORES.TRANSACTIONS, { keyPath: 'id' });
+          txStore = db.createObjectStore(STORES.TRANSACTIONS, { keyPath: 'id' });
           txStore.createIndex('timestamp', 'timestamp', { unique: false });
           txStore.createIndex('activityId', 'activityId', { unique: false });
           txStore.createIndex('status', 'status', { unique: false });
+          txStore.createIndex('clientRequestId', 'clientRequestId', { unique: false });
+        } else if (transaction) {
+          txStore = transaction.objectStore(STORES.TRANSACTIONS);
+          if (txStore && !txStore.indexNames.contains('clientRequestId')) {
+            txStore.createIndex('clientRequestId', 'clientRequestId', { unique: false });
+          }
         }
 
         if (!db.objectStoreNames.contains(STORES.SETTINGS)) {
           db.createObjectStore(STORES.SETTINGS, { keyPath: 'key' });
+        }
+
+        if (!db.objectStoreNames.contains(STORES.IDEMPOTENCY_RECEIPTS)) {
+          const receiptStore = db.createObjectStore(STORES.IDEMPOTENCY_RECEIPTS, { keyPath: 'clientRequestId' });
+          receiptStore.createIndex('createdAt', 'createdAt', { unique: false });
+          receiptStore.createIndex('transactionId', 'transactionId', { unique: false });
         }
       };
 
@@ -92,11 +136,14 @@ const LS_KEYS = {
   [STORES.CONSUMPTIONS]: 'nasha_ls_consumptions',
   [STORES.TRANSACTIONS]: 'nasha_ls_transactions',
   [STORES.SETTINGS]: 'nasha_ls_settings',
+  [STORES.IDEMPOTENCY_RECEIPTS]: 'nasha_ls_idempotency_receipts',
 };
 
 function readFromLocalStorage<T>(key: string, defaultValue: T): T {
   try {
-    const raw = localStorage.getItem(key);
+    const ls = getGlobalLocalStorage();
+    if (!ls) return defaultValue;
+    const raw = ls.getItem(key);
     return raw ? JSON.parse(raw) : defaultValue;
   } catch (e) {
     console.error('LocalStorage read error:', e);
@@ -106,7 +153,9 @@ function readFromLocalStorage<T>(key: string, defaultValue: T): T {
 
 function writeToLocalStorage<T>(key: string, value: T): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const ls = getGlobalLocalStorage();
+    if (!ls) return;
+    ls.setItem(key, JSON.stringify(value));
   } catch (e) {
     console.error('LocalStorage write error:', e);
   }
@@ -270,7 +319,8 @@ export async function loadSetting<T>(key: string, defaultValue: T): Promise<T> {
       request.onerror = () => resolve(defaultValue);
     });
   } catch (err) {
-    const lsVal = localStorage.getItem(`nasha_setting_${key}`);
+    const ls = getGlobalLocalStorage();
+    const lsVal = ls ? ls.getItem(`nasha_setting_${key}`) : null;
     return lsVal ? JSON.parse(lsVal) : defaultValue;
   }
 }
@@ -288,9 +338,197 @@ export async function saveSetting<T>(key: string, value: T): Promise<void> {
     });
   } catch (err) {
     try {
-      localStorage.setItem(`nasha_setting_${key}`, JSON.stringify(value));
+      const ls = getGlobalLocalStorage();
+      if (ls) {
+        ls.setItem(`nasha_setting_${key}`, JSON.stringify(value));
+      }
     } catch (e) {
       console.error(e);
     }
   }
 }
+
+export interface AtomicEntryResult {
+  receipt: IdempotencyReceipt;
+  isDuplicate: boolean;
+}
+
+/**
+ * Executes an atomic readwrite transaction across the target record store,
+ * the transactions ledger store, and the idempotency_receipts store.
+ *
+ * Guarantees:
+ * 1. If clientRequestId was already processed, returns the exact original receipt
+ *    with isDuplicate = true without creating duplicate records or modifying balance.
+ * 2. If clientRequestId is fresh, atomically inserts record, transaction, and receipt.
+ * 3. If an error or abort occurs, all changes roll back together.
+ * 4. Resolves exactly once without conflicting resolution paths.
+ */
+export async function executeAtomicEntry(params: {
+  clientRequestId: string;
+  record: ActivityRecord | ConsumptionRecord;
+  transaction: LedgerTransaction;
+  storeName: typeof STORES.ACTIVITIES | typeof STORES.CONSUMPTIONS;
+  currentBalance: number;
+}): Promise<AtomicEntryResult> {
+  const { clientRequestId, record, transaction, storeName, currentBalance } = params;
+
+  if (!clientRequestId || typeof clientRequestId !== 'string') {
+    throw new Error('clientRequestId is required for atomic entries');
+  }
+
+  try {
+    const db = await getDB();
+
+    return new Promise<AtomicEntryResult>((resolve, reject) => {
+      let settled = false;
+
+      const safeResolve = (result: AtomicEntryResult) => {
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      };
+
+      const safeReject = (err: any) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
+
+      const tx = db.transaction([storeName, STORES.TRANSACTIONS, STORES.IDEMPOTENCY_RECEIPTS], 'readwrite');
+      const receiptsStore = tx.objectStore(STORES.IDEMPOTENCY_RECEIPTS);
+
+      let existingReceipt: IdempotencyReceipt | null = null;
+      let newReceipt: IdempotencyReceipt | null = null;
+
+      // 1. Query idempotency store inside the single atomic transaction
+      const checkReq = receiptsStore.get(clientRequestId);
+
+      checkReq.onsuccess = () => {
+        if (checkReq.result) {
+          // Duplicate detected: capture the original receipt and queue no writes.
+          existingReceipt = checkReq.result as IdempotencyReceipt;
+          return;
+        }
+
+        // 2. Fresh entry: calculate authoritative balance immediately after this transaction
+        const resultingBalance = Math.round((currentBalance + transaction.points) * 10) / 10;
+        newReceipt = {
+          clientRequestId,
+          status: 'completed',
+          actionType: storeName === STORES.ACTIVITIES ? 'activity' : 'consumption',
+          recordId: record.id,
+          transactionId: transaction.id,
+          pointsAwarded: transaction.points,
+          resultingBalance,
+          createdAt: new Date().toISOString(),
+        };
+
+        const recordStore = tx.objectStore(storeName);
+        const txStore = tx.objectStore(STORES.TRANSACTIONS);
+
+        recordStore.put(record);
+        txStore.put(transaction);
+        receiptsStore.put(newReceipt);
+      };
+
+      checkReq.onerror = () => {
+        safeReject(checkReq.error || new Error('Failed to query idempotency receipt'));
+      };
+
+      tx.oncomplete = () => {
+        if (existingReceipt) {
+          safeResolve({ receipt: existingReceipt, isDuplicate: true });
+        } else if (newReceipt) {
+          safeResolve({ receipt: newReceipt, isDuplicate: false });
+        } else {
+          safeReject(new Error('Transaction completed without creating or locating receipt'));
+        }
+      };
+
+      tx.onerror = () => {
+        safeReject(tx.error || new Error('IndexedDB atomic transaction failed'));
+      };
+
+      tx.onabort = () => {
+        if (!settled) {
+          safeReject(tx.error || new Error('IndexedDB atomic transaction was aborted'));
+        }
+      };
+    });
+  } catch (err) {
+    // LocalStorage Fallback for non-browser or non-IndexedDB environments
+    return executeAtomicEntryLocalStorage(params);
+  }
+}
+
+/**
+ * LocalStorage atomic fallback helper
+ */
+function executeAtomicEntryLocalStorage(params: {
+  clientRequestId: string;
+  record: ActivityRecord | ConsumptionRecord;
+  transaction: LedgerTransaction;
+  storeName: typeof STORES.ACTIVITIES | typeof STORES.CONSUMPTIONS;
+  currentBalance: number;
+}): AtomicEntryResult {
+  const { clientRequestId, record, transaction, storeName, currentBalance } = params;
+  const receiptsKey = LS_KEYS[STORES.IDEMPOTENCY_RECEIPTS];
+  const receipts = readFromLocalStorage<IdempotencyReceipt[]>(receiptsKey, []);
+
+  const existing = receipts.find((r) => r.clientRequestId === clientRequestId);
+  if (existing) {
+    return { receipt: existing, isDuplicate: true };
+  }
+
+  const resultingBalance = Math.round((currentBalance + transaction.points) * 10) / 10;
+  const newReceipt: IdempotencyReceipt = {
+    clientRequestId,
+    status: 'completed',
+    actionType: storeName === STORES.ACTIVITIES ? 'activity' : 'consumption',
+    recordId: record.id,
+    transactionId: transaction.id,
+    pointsAwarded: transaction.points,
+    resultingBalance,
+    createdAt: new Date().toISOString(),
+  };
+
+  const recordKey = LS_KEYS[storeName];
+  const records = readFromLocalStorage<any[]>(recordKey, []);
+  records.push(record);
+
+  const txKey = LS_KEYS[STORES.TRANSACTIONS];
+  const txs = readFromLocalStorage<any[]>(txKey, []);
+  txs.push(transaction);
+
+  receipts.push(newReceipt);
+
+  writeToLocalStorage(recordKey, records);
+  writeToLocalStorage(txKey, txs);
+  writeToLocalStorage(receiptsKey, receipts);
+
+  return { receipt: newReceipt, isDuplicate: false };
+}
+
+/**
+ * Query an idempotency receipt by clientRequestId.
+ */
+export async function getIdempotencyReceipt(clientRequestId: string): Promise<IdempotencyReceipt | null> {
+  try {
+    const db = await getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORES.IDEMPOTENCY_RECEIPTS, 'readonly');
+      const store = tx.objectStore(STORES.IDEMPOTENCY_RECEIPTS);
+      const req = store.get(clientRequestId);
+      req.onsuccess = () => resolve((req.result as IdempotencyReceipt) || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch (err) {
+    const receiptsKey = LS_KEYS[STORES.IDEMPOTENCY_RECEIPTS];
+    const receipts = readFromLocalStorage<IdempotencyReceipt[]>(receiptsKey, []);
+    return receipts.find((r) => r.clientRequestId === clientRequestId) || null;
+  }
+}
+

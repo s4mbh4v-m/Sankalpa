@@ -9,6 +9,7 @@ import {
   ConsumptionRecord,
   ActivityTypeConfig,
   ConsumptionTypeConfig,
+  IdempotencyReceipt,
   LedgerTransaction,
   PointsEngineSettings,
   UserPreferences,
@@ -41,8 +42,10 @@ import {
   clearAllStores,
   loadSetting,
   saveSetting,
+  executeAtomicEntry,
   STORES,
 } from '../db/indexedDB';
+import { watchBridgeService } from '../services/watchBridgeService';
 import { generateSampleData } from '../data/sampleData';
 
 interface ToastState {
@@ -91,7 +94,8 @@ interface LedgerContextType {
     intensity?: IntensityLevel;
     timestamp: string;
     notes?: string;
-  }) => Promise<{ success: boolean; error?: string }>;
+    clientRequestId?: string;
+  }) => Promise<{ success: boolean; isDuplicate?: boolean; receipt?: IdempotencyReceipt; error?: string }>;
 
   updateActivity: (
     id: string,
@@ -118,7 +122,8 @@ interface LedgerContextType {
     abv?: number;
     brandOrType?: string;
     notes?: string;
-  }) => Promise<{ success: boolean; error?: string; warning?: string }>;
+    clientRequestId?: string;
+  }) => Promise<{ success: boolean; isDuplicate?: boolean; receipt?: IdempotencyReceipt; error?: string; warning?: string }>;
 
   updateConsumption: (
     id: string,
@@ -325,6 +330,34 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     init();
   }, []);
 
+  // Sync settings with watch bridge service
+  useEffect(() => {
+    watchBridgeService.initNativeListener();
+  }, []);
+
+  useEffect(() => {
+    watchBridgeService.updateSettings(settings);
+  }, [settings]);
+
+  // Handle watch entries saved directly through watch bridge
+  useEffect(() => {
+    const unsubscribe = watchBridgeService.onEntrySaved((entry, tx, isActivity) => {
+      if (isActivity) {
+        setActivities((prev) => [entry as ActivityRecord, ...prev.filter((a) => a.id !== entry.id)]);
+      } else {
+        setConsumptions((prev) => [entry as ConsumptionRecord, ...prev.filter((c) => c.id !== entry.id)]);
+      }
+      setTransactions((prev) => [tx, ...prev.filter((t) => t.id !== tx.id)]);
+
+      showToast(
+        isActivity
+          ? `+${tx.points} Punya recorded from Watch!`
+          : `-${Math.abs(tx.points)} Papa recorded from Watch!`
+      );
+    });
+    return unsubscribe;
+  }, [showToast]);
+
   // Computed Values
   const totalPointsBalance = useMemo(() => calculateLedgerBalance(transactions), [transactions]);
   const pointsEarnedToday = useMemo(() => calculatePointsEarnedOnDay(transactions, new Date()), [transactions]);
@@ -449,7 +482,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     intensity?: IntensityLevel;
     timestamp: string;
     notes?: string;
-  }) => {
+    clientRequestId?: string;
+  }): Promise<{ success: boolean; isDuplicate?: boolean; receipt?: IdempotencyReceipt; error?: string }> => {
     const config = settings.activityTypes.find((a) => a.id === params.typeId);
     if (!config) {
       return { success: false, error: 'Selected activity type does not exist' };
@@ -472,10 +506,21 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         existingTransactions: transactions,
       });
 
-      await Promise.all([
-        putIntoStore(STORES.ACTIVITIES, activity),
-        putIntoStore(STORES.TRANSACTIONS, transaction),
-      ]);
+      const effectiveRequestId = params.clientRequestId || `local_act_${activity.id}`;
+      activity.clientRequestId = effectiveRequestId;
+      transaction.clientRequestId = effectiveRequestId;
+
+      const atomicResult = await executeAtomicEntry({
+        clientRequestId: effectiveRequestId,
+        record: activity,
+        transaction,
+        storeName: STORES.ACTIVITIES,
+        currentBalance: totalPointsBalance,
+      });
+
+      if (atomicResult.isDuplicate) {
+        return { success: true, isDuplicate: true, receipt: atomicResult.receipt };
+      }
 
       setActivities((prev) => [activity, ...prev]);
       setTransactions((prev) => [transaction, ...prev]);
@@ -486,7 +531,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         },
       });
 
-      return { success: true };
+      return { success: true, isDuplicate: false, receipt: atomicResult.receipt };
     } catch (err: any) {
       return { success: false, error: err.message || 'Failed to save activity' };
     }
@@ -621,7 +666,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     abv?: number;
     brandOrType?: string;
     notes?: string;
-  }) => {
+    clientRequestId?: string;
+  }): Promise<{ success: boolean; isDuplicate?: boolean; receipt?: IdempotencyReceipt; error?: string; warning?: string }> => {
     const config = settings.consumptionTypes.find((c) => c.id === params.typeId);
     if (!config) {
       return { success: false, error: 'Selected consumption type does not exist' };
@@ -660,16 +706,27 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         existingTransactions: transactions,
       });
 
-      await Promise.all([
-        putIntoStore(STORES.CONSUMPTIONS, consumption),
-        putIntoStore(STORES.TRANSACTIONS, transaction),
-      ]);
+      const effectiveRequestId = params.clientRequestId || `local_cns_${consumption.id}`;
+      consumption.clientRequestId = effectiveRequestId;
+      transaction.clientRequestId = effectiveRequestId;
+
+      const atomicResult = await executeAtomicEntry({
+        clientRequestId: effectiveRequestId,
+        record: consumption,
+        transaction,
+        storeName: STORES.CONSUMPTIONS,
+        currentBalance: totalPointsBalance,
+      });
+
+      if (atomicResult.isDuplicate) {
+        return { success: true, isDuplicate: true, receipt: atomicResult.receipt };
+      }
 
       setConsumptions((prev) => [consumption, ...prev]);
       setTransactions((prev) => [transaction, ...prev]);
 
       // Check balance condition (honesty warning if zero or negative)
-      const newBalance = totalPointsBalance - consumption.pointsCharged;
+      const newBalance = atomicResult.receipt.resultingBalance;
       let warning: string | undefined;
       if (newBalance <= 0) {
         warning = `Note: Point balance is now ${newBalance} pts. Record saved honestly.`;
@@ -687,7 +744,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       );
 
-      return { success: true, warning };
+      return { success: true, isDuplicate: false, receipt: atomicResult.receipt, warning };
     } catch (err: any) {
       return { success: false, error: err.message || 'Failed to log consumption' };
     }

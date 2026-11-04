@@ -46,6 +46,7 @@ export interface ActivityRecord {
   pointsEarned: number;
   notes?: string;
   transactionId: string; // Links 1-to-1 to ledger transaction
+  clientRequestId?: string; // Links to client submission for idempotency tracking
   createdAt: string;
   updatedAt: string;
 }
@@ -100,6 +101,7 @@ export interface ConsumptionRecord {
   timestamp: string; // ISO string
   pointsCharged: number; // cost charged (positive number, records signed negative in ledger)
   transactionId: string; // links 1-to-1 to ledger transaction
+  clientRequestId?: string; // links to client submission for idempotency tracking
 
   // Optional contextual fields:
   category?: 'cigarette' | 'alcohol' | string; // for backward compatibility
@@ -125,6 +127,7 @@ export interface LedgerTransaction {
   description: string;
   activityId?: string; // strictly links to activity to prevent duplicate rewards
   consumptionId?: string; // strictly links to consumption to prevent duplicate deductions
+  clientRequestId?: string; // Links to client submission for idempotency tracking
   status: 'active' | 'reversed';
   reversedAt?: string;
   originalTransactionId?: string; // if this is a reversal entry
@@ -132,6 +135,17 @@ export interface LedgerTransaction {
   notes?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface IdempotencyReceipt {
+  clientRequestId: string;
+  status: 'completed';
+  actionType: 'activity' | 'consumption';
+  recordId: string;
+  transactionId: string;
+  pointsAwarded: number; // signed points (+ for reward, - for consumption)
+  resultingBalance: number; // authoritative balance immediately after this transaction was applied
+  createdAt: string; // ISO string
 }
 
 export interface PointsEngineSettings {

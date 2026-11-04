@@ -82,15 +82,24 @@ jobs:
           chmod +x android/gradlew
           echo "Gradle wrapper and Android build files verified."
 
-      - name: Build Android Debug APK with Gradle
+      - name: Build Android Phone and Wear Debug APKs with Gradle
         run: |
           cd android
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew :app:assembleDebug :wear:assembleDebug --no-daemon --stacktrace
 
-      - name: Upload Debug APK Artifact
+      - name: Upload Phone Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sankalpa-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload Wear OS Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sankalpa-wear-debug-apk
+          path: android/wear/build/outputs/apk/debug/wear-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+

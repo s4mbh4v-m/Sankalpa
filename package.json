@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/engine.test.ts",
+    "test": "tsx tests/engine.test.ts && tsx tests/idempotency.test.ts && tsx tests/bridge.test.ts && tsx tests/watchProtocol.test.ts",
     "cap:sync": "npm run build && npx cap sync android",
     "cap:icons": "tsx scripts/generate-android-icons.ts"
   },
@@ -35,6 +35,7 @@
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "fake-indexeddb": "^6.2.7",
     "sharp": "^0.35.5",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

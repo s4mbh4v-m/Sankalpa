@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SANKALPA</string>
+    <string name="punya">PUNYA</string>
+    <string name="papa">PAPA</string>
+    <string name="punya_subtitle">Virtuous Action</string>
+    <string name="papa_subtitle">Shadow Ledger</string>
+    <string name="phone_active">Phone Ready</string>
+    <string name="phone_not_active">Open Phone App</string>
+    <string name="phone_unreachable">Phone Disconnected</string>
+</resources>

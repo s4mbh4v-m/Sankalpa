@@ -64,7 +64,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ onBegin }) => {
                 </span>
               </h3>
               <p className="text-xs text-[#a89d8e] leading-relaxed font-sans">
-                Record activities and habits that earn points according to your personal rules.
+                Record activities and habits that earn Karma according to your personal rules.
               </p>
             </div>
           </div>
@@ -82,7 +82,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ onBegin }) => {
                 </span>
               </h3>
               <p className="text-xs text-[#a9949d] leading-relaxed font-sans">
-                Track consumption and other choices you want to monitor, with point deductions defined by your rules.
+                Track consumption and other choices you want to monitor, with Karma deductions defined by your rules.
               </p>
             </div>
           </div>
@@ -97,7 +97,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ onBegin }) => {
                 Your Ledger
               </h3>
               <p className="text-xs text-[#a39cae] leading-relaxed font-sans">
-                Review your recorded choices and see how your points change over time.
+                Review your recorded choices and see how your Karma changes over time.
               </p>
             </div>
           </div>
@@ -127,7 +127,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ onBegin }) => {
                 Make it yours
               </h3>
               <p className="text-xs text-[#a29cae] leading-relaxed font-sans">
-                Configure activity types, consumption types, point rules, and personal limits to match your goals.
+                Configure activity types, consumption types, Karma rules, and personal limits to match your goals.
               </p>
             </div>
           </div>

@@ -33,6 +33,10 @@ import {
   X,
   Power,
   ChevronRight,
+  FolderOpen,
+  Share2,
+  AlertCircle,
+  Wine,
 } from 'lucide-react';
 import {
   calculateActivityPoints,
@@ -43,6 +47,12 @@ import {
   reverseTransaction,
   DEFAULT_SETTINGS,
 } from '../../engine/pointsEngine';
+import {
+  backupService,
+  BackupLocationInfo,
+  BackupExportOutcome,
+  formatByteSize,
+} from '../../services/backupService';
 import { PunyaSymbol, PapaSymbol } from '../common/SacredSymbols';
 
 export type SettingsSection = 'activities' | 'consumptions' | 'rules' | 'limits' | 'data';
@@ -70,6 +80,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     deleteConsumptionType,
     toggleConsumptionTypeEnabled,
     exportBackupJSON,
+    exportFullBackupJSON,
     importBackupJSON,
     loadSampleDataset,
     clearAllData,
@@ -133,10 +144,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [cnsPointsPerTimeInterval, setCnsPointsPerTimeInterval] = useState(5);
   const [cnsIntervalRounding, setCnsIntervalRounding] = useState<RoundingRule>('proportional');
   const [cnsFixedCost, setCnsFixedCost] = useState(20);
-  const [cnsAllowDecimals, setCnsAllowDecimals] = useState(false);
-  const [cnsMinQuantity, setCnsMinQuantity] = useState(1);
+  const [cnsAllowDecimals, setCnsAllowDecimals] = useState(true);
+  const [cnsMinQuantity, setCnsMinQuantity] = useState<number | undefined>(undefined);
   const [cnsMaxQuantity, setCnsMaxQuantity] = useState(100);
   const [cnsHasAlcohol, setCnsHasAlcohol] = useState(false);
+  const [cnsStandardDrinksText, setCnsStandardDrinksText] = useState('');
+  const [cnsFormError, setCnsFormError] = useState<string | null>(null);
   const [cnsHasBrand, setCnsHasBrand] = useState(false);
   const [cnsDailyLimit, setCnsDailyLimit] = useState<number | undefined>(undefined);
   const [cnsWeeklyLimit, setCnsWeeklyLimit] = useState<number | undefined>(undefined);
@@ -155,6 +168,22 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [importPreview, setImportPreview] = useState<any | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
+
+  // SAF Backup States
+  const [backupLocation, setBackupLocation] = useState<BackupLocationInfo | null>(null);
+  const [isBackupWorking, setIsBackupWorking] = useState(false);
+  const [backupOutcome, setBackupOutcome] = useState<BackupExportOutcome | null>(null);
+
+  const refreshBackupLocation = React.useCallback(async () => {
+    const loc = await backupService.getBackupLocation();
+    setBackupLocation(loc);
+  }, []);
+
+  React.useEffect(() => {
+    if (activeSection === 'data') {
+      refreshBackupLocation();
+    }
+  }, [activeSection, refreshBackupLocation]);
 
   // Test suite results
   const [testResults, setTestResults] = useState<{
@@ -243,10 +272,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setCnsPointsPerTimeInterval(5);
     setCnsIntervalRounding('proportional');
     setCnsFixedCost(20);
-    setCnsAllowDecimals(false);
-    setCnsMinQuantity(1);
+    setCnsAllowDecimals(true);
+    setCnsMinQuantity(undefined);
     setCnsMaxQuantity(100);
     setCnsHasAlcohol(false);
+    setCnsStandardDrinksText('');
+    setCnsFormError(null);
     setCnsHasBrand(false);
     setCnsDailyLimit(undefined);
     setCnsWeeklyLimit(undefined);
@@ -266,10 +297,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setCnsPointsPerTimeInterval(cns.pointsPerTimeInterval || 5);
     setCnsIntervalRounding(cns.intervalRounding || 'proportional');
     setCnsFixedCost(cns.fixedCost || 20);
-    setCnsAllowDecimals(cns.allowDecimals || false);
-    setCnsMinQuantity(cns.minQuantity || 1);
+    setCnsAllowDecimals(true);
+    setCnsMinQuantity(cns.minQuantity === 1 || cns.minQuantity === 0.5 ? undefined : cns.minQuantity);
     setCnsMaxQuantity(cns.maxQuantity || 100);
     setCnsHasAlcohol(cns.hasAlcoholDetails || false);
+    setCnsStandardDrinksText(
+      cns.standardDrinksPerUnit !== undefined ? String(cns.standardDrinksPerUnit) : ''
+    );
+    setCnsFormError(null);
     setCnsHasBrand(cns.hasBrandOrType || false);
     setCnsDailyLimit(cns.dailyLimit);
     setCnsWeeklyLimit(cns.weeklyLimit);
@@ -279,7 +314,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   // Save Consumption Form
   const handleSaveConsumptionType = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCnsFormError(null);
     if (!cnsName.trim()) return;
+
+    let parsedStandardDrinks: number | undefined;
+    if (cnsCategory === 'alcohol') {
+      const trimmed = cnsStandardDrinksText.trim();
+      const parsed = Number(trimmed);
+      if (!trimmed || !Number.isFinite(parsed) || parsed <= 0) {
+        setCnsFormError('Standard Drinks is required for Alcohol categories and must be greater than 0.');
+        return;
+      }
+      parsedStandardDrinks = Math.round(parsed * 100) / 100;
+    }
 
     const payload: Omit<ConsumptionTypeConfig, 'id'> = {
       name: cnsName.trim(),
@@ -296,10 +343,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       intervalRounding:
         cnsMethod === 'per_quantity' || cnsMethod === 'per_interval' ? cnsIntervalRounding : undefined,
       fixedCost: cnsMethod === 'fixed_cost' ? cnsFixedCost : undefined,
-      allowDecimals: cnsAllowDecimals,
+      allowDecimals: true,
       minQuantity: cnsMinQuantity,
       maxQuantity: cnsMaxQuantity,
       hasAlcoholDetails: cnsHasAlcohol,
+      standardDrinksPerUnit: parsedStandardDrinks,
       hasBrandOrType: cnsHasBrand,
       dailyLimit: cnsDailyLimit ? Number(cnsDailyLimit) : undefined,
       weeklyLimit: cnsWeeklyLimit ? Number(cnsWeeklyLimit) : undefined,
@@ -311,6 +359,61 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       await addConsumptionType(payload);
     }
     setIsConsumptionModalOpen(false);
+  };
+
+  // Native SAF Backup Handlers
+  const handleChooseBackupLocation = async () => {
+    setIsBackupWorking(true);
+    try {
+      const result = await backupService.chooseBackupLocation();
+      if (!result.cancelled && result.hasLocation) {
+        setBackupLocation(result);
+        setBackupOutcome(null);
+        showToast(`Backup folder set to ${result.displayLabel || result.folderName}`);
+      } else if (result.cancelled) {
+        showToast('Folder selection cancelled', { type: 'info' });
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to select backup folder.';
+      showToast(msg, { type: 'error' });
+      setBackupOutcome({
+        status: 'error',
+        message: msg,
+        errorCode: err?.code || 'PICKER_FAILED',
+      });
+    } finally {
+      setIsBackupWorking(false);
+      await refreshBackupLocation();
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setIsBackupWorking(true);
+    setBackupOutcome(null);
+    try {
+      const jsonStr = await exportFullBackupJSON();
+      const outcome = await backupService.exportBackup(jsonStr);
+      setBackupOutcome(outcome);
+      await refreshBackupLocation();
+
+      if (outcome.status === 'success') {
+        showToast(outcome.message, { type: 'success' });
+      } else if (outcome.status === 'cancelled') {
+        showToast(outcome.message, { type: 'info' });
+      } else {
+        showToast(outcome.message, { type: 'error' });
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Unexpected error exporting backup.';
+      setBackupOutcome({
+        status: 'error',
+        errorCode: 'EXPORT_ERROR',
+        message: msg,
+      });
+      showToast(msg, { type: 'error' });
+    } finally {
+      setIsBackupWorking(false);
+    }
   };
 
   // Save Global Rules
@@ -326,7 +429,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       },
     };
     await updateSettings(updated);
-    showToast('Saved point calculation rules');
+    showToast('Saved Karma calculation rules');
   };
 
   // In-browser test runner
@@ -360,7 +463,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         durationRounding: 'proportional',
       };
       const p1 = calculateActivityPoints(c1, { durationMinutes: 30 }, settings);
-      tAssert(p1.basePoints === 60, 'Duration 30m @ 30pts/15m = 60 base pts');
+      tAssert(p1.basePoints === 60, 'Duration 30m @ 30 Karma/15m = 60 base Karma');
 
       // 2. Repetition calculation
       const c2: ActivityTypeConfig = {
@@ -376,7 +479,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         repetitionRounding: 'proportional',
       };
       const p2 = calculateActivityPoints(c2, { repetitions: 40 }, settings);
-      tAssert(p2.totalPoints === 20, 'Repetitions 40 reps @ 10pts/20 reps = 20 pts');
+      tAssert(p2.totalPoints === 20, 'Repetitions 40 reps @ 10 Karma/20 reps = 20 Karma');
 
       // 3. Fixed reward
       const c3: ActivityTypeConfig = {
@@ -390,7 +493,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         fixedPoints: 25,
       };
       const p3 = calculateActivityPoints(c3, {}, settings);
-      tAssert(p3.totalPoints === 25, 'Fixed reward = 25 pts flat');
+      tAssert(p3.totalPoints === 25, 'Fixed reward = 25 Karma flat');
 
       // 4. Consumption calculation
       const cc1: ConsumptionTypeConfig = {
@@ -405,7 +508,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         allowDecimals: false,
       };
       const cp1 = calculateConsumptionPoints(cc1, 3);
-      tAssert(cp1.totalCost === 30, 'Consumption 3 units @ 10 pts = 30 pts cost');
+      tAssert(cp1.totalCost === 30, 'Consumption 3 units @ 10 Karma = 30 Karma cost');
 
       // 5. Signed ledger balance
       const pair = createActivityWithTransaction({
@@ -419,7 +522,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         timestamp: new Date().toISOString(),
       });
       const bal = calculateLedgerBalance([pair.transaction, cPair.transaction]);
-      tAssert(bal === 20, 'Signed balance: +30 reward -10 consumption = 20 pts net');
+      tAssert(bal === 20, 'Signed balance: +30 reward -10 consumption = 20 Karma net');
     } catch (e: any) {
       logs.push(`Error: ${e.message}`);
       failed++;
@@ -483,7 +586,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <span>Consumption Types ({settings.consumptionTypes.length})</span>
           </button>
 
-          {/* Section 3: Point Rules */}
+          {/* Section 3: Karma Rules */}
           <button
             role="tab"
             aria-selected={activeSection === 'rules'}
@@ -495,7 +598,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             }`}
           >
             <Sliders className={`w-3.5 h-3.5 ${activeSection === 'rules' ? 'text-[#C6A45C]' : 'text-[#8a8276]'}`} />
-            <span>Point Rules</span>
+            <span>Karma Rules</span>
           </button>
 
           {/* Section 4: Personal Limits */}
@@ -540,7 +643,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs text-slate-400">
-              Configure point calculation methods for each activity independently.
+              Configure Karma calculation methods for each activity independently.
             </span>
             <button
               onClick={openNewActivityModal}
@@ -555,11 +658,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             {settings.activityTypes.map((type) => {
               let methodSummary = '';
               if (type.calculationMethod === 'duration') {
-                methodSummary = `${type.pointsPerDurationInterval} pts / ${type.durationIntervalMinutes}m (${type.durationRounding || 'proportional'})`;
+                methodSummary = `${type.pointsPerDurationInterval} Karma / ${type.durationIntervalMinutes}m (${type.durationRounding || 'proportional'})`;
               } else if (type.calculationMethod === 'repetition') {
-                methodSummary = `${type.pointsPerRepetitionInterval} pts / ${type.repetitionIntervalCount} reps (${type.repetitionRounding || 'proportional'})`;
+                methodSummary = `${type.pointsPerRepetitionInterval} Karma / ${type.repetitionIntervalCount} reps (${type.repetitionRounding || 'proportional'})`;
               } else {
-                methodSummary = `Fixed ${type.fixedPoints} pts`;
+                methodSummary = `Fixed ${type.fixedPoints} Karma`;
               }
 
               return (
@@ -624,13 +727,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* SECTION 2: CONSUMPTION TYPES (POINT COSTS) */}
+      {/* SECTION 2: CONSUMPTION TYPES (KARMA COSTS) */}
       {/* ========================================================================= */}
       {activeSection === 'consumptions' && (
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs text-slate-400">
-              Configure point cost categories (smoking, alcohol, gaming, food, etc.).
+              Configure Karma cost categories (smoking, alcohol, gaming, food, etc.).
             </span>
             <button
               onClick={openNewConsumptionModal}
@@ -645,13 +748,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             {settings.consumptionTypes.map((cns) => {
               let rateDesc = '';
               if (cns.chargingMethod === 'fixed_cost') {
-                rateDesc = `Fixed cost: ${cns.fixedCost} pts per entry`;
+                rateDesc = `Fixed cost: ${cns.fixedCost} Karma per entry`;
               } else if (cns.chargingMethod === 'per_unit') {
-                rateDesc = `${cns.pointsPerUnit} pts per ${cns.unitName}`;
+                rateDesc = `${cns.pointsPerUnit} Karma per ${cns.unitName}`;
               } else if (cns.chargingMethod === 'per_quantity') {
-                rateDesc = `${cns.pointsPerQuantityInterval} pts per ${cns.quantityInterval} ${cns.unitName}s`;
+                rateDesc = `${cns.pointsPerQuantityInterval} Karma per ${cns.quantityInterval} ${cns.unitName}s`;
               } else {
-                rateDesc = `${cns.pointsPerTimeInterval} pts per ${cns.timeIntervalMinutes}m`;
+                rateDesc = `${cns.pointsPerTimeInterval} Karma per ${cns.timeIntervalMinutes}m`;
               }
 
               return (
@@ -678,6 +781,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <p className="text-[11px] text-[#E77A56] font-mono mt-0.5 font-medium">{rateDesc}</p>
                     <p className="text-[10px] text-slate-400 mt-0.5">
                       Unit: {cns.unitName}
+                      {cns.category === 'alcohol' ? (
+                        typeof cns.standardDrinksPerUnit === 'number' && cns.standardDrinksPerUnit > 0 ? (
+                          ` · ${cns.standardDrinksPerUnit} std drink${cns.standardDrinksPerUnit !== 1 ? 's' : ''}/${cns.unitName}`
+                        ) : (
+                          <span className="text-amber-300 font-medium">
+                            {' '}
+                            · Standard drinks: Unconfigured
+                          </span>
+                        )
+                      ) : (
+                        ''
+                      )}
                       {cns.dailyLimit ? ` · Daily limit: ${cns.dailyLimit}` : ''}
                       {cns.weeklyLimit ? ` · Weekly limit: ${cns.weeklyLimit}` : ''}
                     </p>
@@ -718,7 +833,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* SECTION 3: POINT RULES & BONUSES */}
+      {/* SECTION 3: KARMA RULES & BONUSES */}
       {/* ========================================================================= */}
       {activeSection === 'rules' && (
         <form onSubmit={handleSaveGlobalRules} className="bg-[#151419]/90 border border-[#30293b] rounded-3xl p-5 space-y-4 shadow-xl backdrop-blur-md">
@@ -777,7 +892,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 />
               </div>
               <div>
-                <span className="text-[11px] text-[#9a9184] block mb-1">Bonus Points Awarded</span>
+                <span className="text-[11px] text-[#9a9184] block mb-1">Bonus Karma Awarded</span>
                 <input
                   type="number"
                   min="0"
@@ -845,36 +960,153 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
 
             <p className="text-xs text-[#8e95a5]">
-              Export a full JSON backup including your custom activities, consumption types, point rules, and ledger transactions.
+              Export a verified JSON backup including all activities, consumptions, ledger transactions, custom types, rules, preferences, and receipts.
             </p>
+
+            {/* Backup Destination Selector (Android Storage Access Framework) */}
+            {backupService.isNativeAndroid() && (
+              <div className="p-3.5 rounded-2xl bg-[#090d14] border border-[#1d273b] space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="text-[10px] uppercase tracking-wider font-bold text-[#8e95a5] block">
+                      Backup Destination
+                    </span>
+                    {backupLocation?.hasLocation ? (
+                      <>
+                        <p className="text-xs font-semibold text-[#F2EBDD] truncate mt-0.5">
+                          {backupLocation.folderName || 'Selected Folder'}
+                        </p>
+                        <p className="text-[11px] text-[#8e95a5]">
+                          {backupLocation.providerLabel || 'Device Storage'}
+                          {backupLocation.isAccessible ? (
+                            <span className="text-emerald-400 ml-1.5 font-medium">· Ready</span>
+                          ) : (
+                            <span className="text-rose-400 ml-1.5 font-medium">
+                              · {backupLocation.invalidReason === 'PERMISSION_REVOKED'
+                                ? 'Permission revoked'
+                                : 'Folder unavailable'}
+                            </span>
+                          )}
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-xs text-amber-300/90 mt-0.5">
+                        No backup location chosen yet. Select a folder to save backups safely.
+                      </p>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isBackupWorking}
+                    onClick={handleChooseBackupLocation}
+                    className="shrink-0 px-3 py-1.5 bg-[#161f2f] hover:bg-[#1e2a3f] border border-[#2c3b59] rounded-xl text-[11px] font-serif font-semibold text-[#F2EBDD] flex items-center gap-1.5 transition disabled:opacity-50"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[#C6A45C]" />
+                    <span>{backupLocation?.hasLocation ? 'Change Location' : 'Choose Backup Location'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               <button
-                onClick={() => {
-                  const jsonStr = exportBackupJSON();
-                  const blob = new Blob([jsonStr], { type: 'application/json' });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `sankalpa-backup-${new Date().toISOString().slice(0, 10)}.json`;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                  showToast('Exported complete backup JSON');
-                }}
-                className="min-h-[44px] p-2.5 bg-[#151a24] hover:bg-[#1c2330] border border-[#273248] rounded-xl flex items-center justify-center gap-2 text-xs font-serif font-semibold text-[#F2EBDD] transition shadow-sm"
+                type="button"
+                disabled={isBackupWorking}
+                onClick={handleExportBackup}
+                className="min-h-[44px] p-2.5 bg-[#151a24] hover:bg-[#1c2330] border border-[#273248] rounded-xl flex items-center justify-center gap-2 text-xs font-serif font-semibold text-[#F2EBDD] transition shadow-sm disabled:opacity-50"
               >
                 <Download className="w-4 h-4 text-[#C6A45C]" />
-                <span>Export JSON</span>
+                <span>{isBackupWorking ? 'Exporting...' : 'Export JSON'}</span>
               </button>
 
               <button
-                onClick={() => setIsImportModalOpen(true)}
-                className="min-h-[44px] p-2.5 bg-[#151a24] hover:bg-[#1c2330] border border-[#273248] rounded-xl flex items-center justify-center gap-2 text-xs font-serif font-semibold text-[#F2EBDD] transition shadow-sm"
+                type="button"
+                disabled={isBackupWorking}
+                onClick={() => {
+                  setImportError(null);
+                  setImportPreview(null);
+                  setImportJsonText('');
+                  setIsImportModalOpen(true);
+                }}
+                className="min-h-[44px] p-2.5 bg-[#151a24] hover:bg-[#1c2330] border border-[#273248] rounded-xl flex items-center justify-center gap-2 text-xs font-serif font-semibold text-[#F2EBDD] transition shadow-sm disabled:opacity-50"
               >
                 <Upload className="w-4 h-4 text-[#C6A45C]" />
                 <span>Import JSON</span>
               </button>
             </div>
+
+            {/* Verified Backup Result / Error Feedback */}
+            {backupOutcome && backupOutcome.status === 'success' && (
+              <div className="p-3.5 rounded-2xl bg-emerald-950/35 border border-emerald-700/40 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                    <CheckCircle className="w-4 h-4 shrink-0" />
+                    <span>Backup Verified &amp; Saved</span>
+                  </span>
+                  {backupOutcome.byteSize !== undefined && (
+                    <span className="font-mono text-[11px] text-emerald-200/90">
+                      {formatByteSize(backupOutcome.byteSize)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="text-[11px] text-slate-300 space-y-0.5 font-mono break-all">
+                  <div>File: {backupOutcome.fileName}</div>
+                  {backupOutcome.displayLabel && <div>Location: {backupOutcome.displayLabel}</div>}
+                  {backupOutcome.exportedAt && (
+                    <div>Completed: {new Date(backupOutcome.exportedAt).toLocaleString()}</div>
+                  )}
+                </div>
+
+                {backupOutcome.fileUri && backupService.isNativeAndroid() && (
+                  <div className="pt-1 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await backupService.openOrShareBackup(backupOutcome.fileUri!, 'share');
+                        if (!res.success && res.error) {
+                          showToast(res.error, { type: 'error' });
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-emerald-900/50 hover:bg-emerald-800/60 border border-emerald-600/40 rounded-lg text-[11px] font-semibold text-emerald-100 flex items-center gap-1.5 transition"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Share Backup</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await backupService.openOrShareBackup(backupOutcome.fileUri!, 'open');
+                        if (!res.success && res.error) {
+                          showToast(res.error, { type: 'error' });
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-[#151a24] hover:bg-[#1c2330] border border-[#273248] rounded-lg text-[11px] font-medium text-slate-200 transition"
+                    >
+                      Open
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {backupOutcome && backupOutcome.status === 'cancelled' && (
+              <div className="p-3 rounded-xl bg-[#141821] border border-[#273042] text-xs text-[#9aa3b5]">
+                {backupOutcome.message}
+              </div>
+            )}
+
+            {backupOutcome && backupOutcome.status === 'error' && (
+              <div className="p-3.5 rounded-2xl bg-rose-950/40 border border-rose-700/50 text-xs text-rose-200 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-rose-300">Backup Export Failed</p>
+                  <p className="text-[11px] text-rose-200/90 mt-0.5">{backupOutcome.message}</p>
+                </div>
+              </div>
+            )}
 
             <div className="pt-2 border-t border-[#1c2333] flex items-center justify-between">
               <button
@@ -986,7 +1218,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </div>
 
               <div>
-                <label className="font-semibold text-slate-200 block mb-1">Point Calculation Method</label>
+                <label className="font-semibold text-slate-200 block mb-1">Karma Calculation Method</label>
                 <div className="grid grid-cols-3 gap-2">
                   {(['duration', 'repetition', 'fixed'] as ActivityCalculationMethod[]).map((m) => (
                     <button
@@ -1010,7 +1242,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="p-3 bg-[#15241c] rounded-2xl border border-[#22382c] space-y-3">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <span className="text-[11px] text-slate-400 block mb-1">Points Awarded</span>
+                      <span className="text-[11px] text-slate-400 block mb-1">Karma Awarded</span>
                       <input
                         type="number"
                         min="1"
@@ -1061,7 +1293,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="p-3 bg-[#15241c] rounded-2xl border border-[#22382c] space-y-3">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <span className="text-[11px] text-slate-400 block mb-1">Points Awarded</span>
+                      <span className="text-[11px] text-slate-400 block mb-1">Karma Awarded</span>
                       <input
                         type="number"
                         min="1"
@@ -1100,7 +1332,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {/* FIXED REWARD CONFIG */}
               {actMethod === 'fixed' && (
                 <div className="p-3 bg-[#15241c] rounded-2xl border border-[#22382c] space-y-2">
-                  <span className="text-[11px] text-slate-400 block">Fixed Reward Points</span>
+                  <span className="text-[11px] text-slate-400 block">Fixed Reward Karma</span>
                   <input
                     type="number"
                     min="1"
@@ -1187,7 +1419,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <label className="font-semibold text-slate-200 block mb-1">Category Group</label>
                   <select
                     value={cnsCategory}
-                    onChange={(e) => setCnsCategory(e.target.value)}
+                    onChange={(e) => {
+                      setCnsCategory(e.target.value);
+                      setCnsFormError(null);
+                    }}
                     className="w-full h-9 bg-[#0e1712] border border-[#1d3025] rounded-xl px-2 text-slate-200 focus:outline-none focus:border-amber-500"
                   >
                     <option value="smoking">Smoking</option>
@@ -1199,6 +1434,38 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   </select>
                 </div>
               </div>
+
+              {/* Mandatory Standard Drinks field (Alcohol category only) */}
+              {cnsCategory === 'alcohol' && (
+                <div className="p-3 bg-[#1d1418] rounded-2xl border border-[#C94750]/40 space-y-1.5">
+                  <label
+                    htmlFor="cns-standard-drinks-input"
+                    className="font-semibold text-[#F2EBDD] flex items-center gap-1.5"
+                  >
+                    <Wine className="w-3.5 h-3.5 text-[#E77A56]" />
+                    <span>Standard Drinks</span>
+                    <span className="text-[#C94750]">*</span>
+                  </label>
+                  <input
+                    id="cns-standard-drinks-input"
+                    type="number"
+                    inputMode="decimal"
+                    step="any"
+                    min="0.01"
+                    required
+                    placeholder="e.g. 1 (Beer/Shot), 1.5, 6 (Bottle of Wine)"
+                    value={cnsStandardDrinksText}
+                    onChange={(e) => {
+                      setCnsFormError(null);
+                      setCnsStandardDrinksText(e.target.value);
+                    }}
+                    className="w-full h-9 bg-[#120b0e] border border-[#3a1d28] rounded-lg px-3 font-mono text-amber-300 font-bold focus:outline-none focus:border-[#E77A56]"
+                  />
+                  <p className="text-[10px] text-slate-400">
+                    Standard drinks represented by 1 {cnsUnitName || 'unit'} (e.g. Beer = 1, Bottle of Wine = 6, Pint = 1.5). Does not alter Papa Karma.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <label className="font-semibold text-slate-200 block mb-1">Charging Method</label>
@@ -1228,12 +1495,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {/* Method Pricing Fields */}
               {cnsMethod === 'per_unit' && (
                 <div className="p-3 bg-[#17241d] rounded-2xl border border-[#233b2e] space-y-2">
-                  <span className="text-[11px] text-slate-400 block">Points Charged Per Single {cnsUnitName}</span>
+                  <span className="text-[11px] text-slate-400 block">Karma Deducted Per Single {cnsUnitName}</span>
                   <input
                     type="number"
-                    min="1"
+                    step="any"
+                    min="0.1"
                     value={cnsPointsPerUnit}
-                    onChange={(e) => setCnsPointsPerUnit(parseInt(e.target.value) || 1)}
+                    onChange={(e) => setCnsPointsPerUnit(parseFloat(e.target.value) || 1)}
                     className="w-full h-9 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-amber-300 font-bold text-center"
                   />
                 </div>
@@ -1243,12 +1511,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="p-3 bg-[#17241d] rounded-2xl border border-[#233b2e] space-y-2">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <span className="text-[11px] text-slate-400 block mb-1">Points Charged</span>
+                      <span className="text-[11px] text-slate-400 block mb-1">Karma Deducted</span>
                       <input
                         type="number"
-                        min="1"
+                        step="any"
+                        min="0.1"
                         value={cnsPointsPerQuantity}
-                        onChange={(e) => setCnsPointsPerQuantity(parseInt(e.target.value) || 1)}
+                        onChange={(e) => setCnsPointsPerQuantity(parseFloat(e.target.value) || 1)}
                         className="w-full h-9 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-amber-300 font-bold text-center"
                       />
                     </div>
@@ -1256,9 +1525,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       <span className="text-[11px] text-slate-400 block mb-1">Per Quantity</span>
                       <input
                         type="number"
-                        min="1"
+                        step="any"
+                        min="0.1"
                         value={cnsQuantityInterval}
-                        onChange={(e) => setCnsQuantityInterval(parseInt(e.target.value) || 1)}
+                        onChange={(e) => setCnsQuantityInterval(parseFloat(e.target.value) || 1)}
                         className="w-full h-9 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-white text-center"
                       />
                     </div>
@@ -1270,12 +1540,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="p-3 bg-[#17241d] rounded-2xl border border-[#233b2e] space-y-2">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <span className="text-[11px] text-slate-400 block mb-1">Points Charged</span>
+                      <span className="text-[11px] text-slate-400 block mb-1">Karma Deducted</span>
                       <input
                         type="number"
-                        min="1"
+                        step="any"
+                        min="0.1"
                         value={cnsPointsPerTimeInterval}
-                        onChange={(e) => setCnsPointsPerTimeInterval(parseInt(e.target.value) || 1)}
+                        onChange={(e) => setCnsPointsPerTimeInterval(parseFloat(e.target.value) || 1)}
                         className="w-full h-9 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-amber-300 font-bold text-center"
                       />
                     </div>
@@ -1295,12 +1566,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
               {cnsMethod === 'fixed_cost' && (
                 <div className="p-3 bg-[#17241d] rounded-2xl border border-[#233b2e] space-y-2">
-                  <span className="text-[11px] text-slate-400 block">Fixed Cost Points per Entry</span>
+                  <span className="text-[11px] text-slate-400 block">Fixed Karma Cost per Entry</span>
                   <input
                     type="number"
-                    min="1"
+                    step="any"
+                    min="0.1"
                     value={cnsFixedCost}
-                    onChange={(e) => setCnsFixedCost(parseInt(e.target.value) || 1)}
+                    onChange={(e) => setCnsFixedCost(parseFloat(e.target.value) || 1)}
                     className="w-full h-9 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-amber-300 font-bold text-center"
                   />
                 </div>
@@ -1312,9 +1584,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span className="text-[11px] text-slate-400 block mb-1">Daily Limit (Optional)</span>
                   <input
                     type="number"
+                    step="any"
                     placeholder="None"
                     value={cnsDailyLimit || ''}
-                    onChange={(e) => setCnsDailyLimit(e.target.value ? parseInt(e.target.value) : undefined)}
+                    onChange={(e) => setCnsDailyLimit(e.target.value ? parseFloat(e.target.value) : undefined)}
                     className="w-full h-9 bg-[#0c1410] border border-[#1d3025] rounded-xl px-2 font-mono text-xs text-white"
                   />
                 </div>
@@ -1322,9 +1595,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span className="text-[11px] text-slate-400 block mb-1">Weekly Limit (Optional)</span>
                   <input
                     type="number"
+                    step="any"
                     placeholder="None"
                     value={cnsWeeklyLimit || ''}
-                    onChange={(e) => setCnsWeeklyLimit(e.target.value ? parseInt(e.target.value) : undefined)}
+                    onChange={(e) => setCnsWeeklyLimit(e.target.value ? parseFloat(e.target.value) : undefined)}
                     className="w-full h-9 bg-[#0c1410] border border-[#1d3025] rounded-xl px-2 font-mono text-xs text-white"
                   />
                 </div>
@@ -1339,7 +1613,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     onChange={(e) => setCnsAllowDecimals(e.target.checked)}
                     className="rounded accent-amber-500"
                   />
-                  <span className="text-slate-300">Allow decimal entries (e.g. 1.5 drinks)</span>
+                  <span className="text-slate-300">Allow fractional &amp; decimal entries (e.g. 0.25, 0.5, 1.5)</span>
                 </label>
 
                 <label className="flex items-center gap-2 cursor-pointer">
@@ -1362,6 +1636,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   <span className="text-slate-300">Enable brand / blend name field</span>
                 </label>
               </div>
+
+              {cnsFormError && (
+                <p className="text-xs text-rose-300 bg-rose-950/50 border border-rose-700/50 rounded-xl p-2.5">
+                  {cnsFormError}
+                </p>
+              )}
 
               <div className="flex items-center gap-2 pt-2">
                 <button
@@ -1399,25 +1679,43 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (!file) return;
+                setImportError(null);
+                setImportPreview(null);
                 const r = new FileReader();
                 r.onload = (ev) => {
                   const txt = ev.target?.result as string;
                   setImportJsonText(txt);
                   try {
                     const parsed = JSON.parse(txt);
+                    if (
+                      !parsed ||
+                      parsed.appName !== 'Nasha Ledger' ||
+                      !Array.isArray(parsed.activities) ||
+                      !Array.isArray(parsed.consumptions) ||
+                      !Array.isArray(parsed.transactions)
+                    ) {
+                      setImportError('Unrecognized backup file format.');
+                      return;
+                    }
                     setImportPreview({
-                      acts: parsed.activities?.length || 0,
-                      cons: parsed.consumptions?.length || 0,
-                      txs: parsed.transactions?.length || 0,
+                      acts: parsed.activities.length,
+                      cons: parsed.consumptions.length,
+                      txs: parsed.transactions.length,
                     });
                   } catch {
-                    setImportError('Invalid JSON');
+                    setImportError('Invalid JSON file.');
                   }
                 };
                 r.readAsText(file);
               }}
               className="w-full text-xs text-slate-400"
             />
+
+            {importError && (
+              <div className="p-3 bg-rose-950/40 border border-rose-700/50 rounded-xl text-xs text-rose-200">
+                {importError}
+              </div>
+            )}
 
             {importPreview && (
               <div className="p-3 bg-[#17251f] rounded-xl text-xs space-y-1">

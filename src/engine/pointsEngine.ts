@@ -146,8 +146,7 @@ export const DEFAULT_CONSUMPTION_TYPES: ConsumptionTypeConfig[] = [
     unitName: 'cigarette',
     chargingMethod: 'per_unit',
     pointsPerUnit: 10, // 10 pts per cigarette
-    allowDecimals: false,
-    minQuantity: 1,
+    allowDecimals: true,
     maxQuantity: 100,
     hasBrandOrType: true,
     dailyLimit: 5,
@@ -161,9 +160,8 @@ export const DEFAULT_CONSUMPTION_TYPES: ConsumptionTypeConfig[] = [
     enabled: true,
     unitName: 'drink',
     chargingMethod: 'per_unit',
-    pointsPerUnit: 15, // 15 pts per standard drink
+    pointsPerUnit: 15, // 15 Karma per drink
     allowDecimals: true,
-    minQuantity: 0.5,
     maxQuantity: 20,
     hasAlcoholDetails: true,
     weeklyLimit: 14,
@@ -180,7 +178,7 @@ export const DEFAULT_CONSUMPTION_TYPES: ConsumptionTypeConfig[] = [
     timeIntervalMinutes: 30,
     pointsPerTimeInterval: 5, // 5 pts per 30 minutes
     intervalRounding: 'proportional',
-    allowDecimals: false,
+    allowDecimals: true,
     dailyLimit: 120, // max 120 min
   },
   {
@@ -193,8 +191,7 @@ export const DEFAULT_CONSUMPTION_TYPES: ConsumptionTypeConfig[] = [
     unitName: 'order',
     chargingMethod: 'fixed_cost',
     fixedCost: 20, // 20 pts per order
-    allowDecimals: false,
-    minQuantity: 1,
+    allowDecimals: true,
     maxQuantity: 5,
     weeklyLimit: 2,
   },
@@ -216,6 +213,45 @@ export const DEFAULT_SETTINGS: PointsEngineSettings = {
     dailyStreakBonusPoints: 5,
   },
 };
+
+/**
+ * Rounds a number cleanly to up to 2 decimal places to avoid floating-point artifacts.
+ */
+export function roundTo2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Sorts timestamped ledger/activity/consumption records newest-first (descending chronological order),
+ * without modifying or regenerating any timestamps, with deterministic tie-breaking on identical timestamps.
+ */
+export function sortByTimestampDesc<T extends { timestamp: string; createdAt?: string; id: string }>(
+  items: T[]
+): T[] {
+  return [...items].sort((a, b) => {
+    const aTime = Date.parse(a.timestamp);
+    const bTime = Date.parse(b.timestamp);
+    const aValid = !Number.isNaN(aTime);
+    const bValid = !Number.isNaN(bTime);
+
+    if (aValid && bValid && bTime !== aTime) {
+      return bTime - aTime;
+    }
+    if (aValid !== bValid) {
+      return bValid ? 1 : -1;
+    }
+
+    const aCreated = a.createdAt ? Date.parse(a.createdAt) : NaN;
+    const bCreated = b.createdAt ? Date.parse(b.createdAt) : NaN;
+    const aCreatedValid = !Number.isNaN(aCreated);
+    const bCreatedValid = !Number.isNaN(bCreated);
+    if (aCreatedValid && bCreatedValid && bCreated !== aCreated) {
+      return bCreated - aCreated;
+    }
+
+    return b.id.localeCompare(a.id);
+  });
+}
 
 /**
  * Applies rounding rules (proportional, round_down, round_nearest).
@@ -252,7 +288,7 @@ export function calculateActivityPoints(
       basePoints: 0,
       durationBonus: 0,
       totalPoints: 0,
-      breakdown: `${activityConfig.name} (Point earning disabled)`,
+      breakdown: `${activityConfig.name} (Karma earning disabled)`,
     };
   }
 
@@ -263,7 +299,7 @@ export function calculateActivityPoints(
       basePoints: fixedPts,
       durationBonus: 0,
       totalPoints: fixedPts,
-      breakdown: `Fixed reward: ${fixedPts} pts`,
+      breakdown: `Fixed reward: ${fixedPts} Karma`,
     };
   }
 
@@ -280,7 +316,7 @@ export function calculateActivityPoints(
     const effectiveIntervals = applyRounding(intervals, activityConfig.repetitionRounding || 'proportional');
 
     const totalPoints = Math.round(effectiveIntervals * pointsPerInterval * 10) / 10;
-    const breakdown = `${reps} reps (${pointsPerInterval} pts per ${intervalCount} reps, ${activityConfig.repetitionRounding || 'proportional'})`;
+    const breakdown = `${reps} reps (${pointsPerInterval} Karma per ${intervalCount} reps, ${activityConfig.repetitionRounding || 'proportional'})`;
 
     return {
       basePoints: totalPoints,
@@ -318,9 +354,9 @@ export function calculateActivityPoints(
   }
 
   const totalPoints = Math.round((basePoints + durationBonus) * 10) / 10;
-  const breakdown = `${duration}m (${pointsPerInterval} pts / ${intervalMinutes}m, ${activityConfig.durationRounding || 'proportional'})${
+  const breakdown = `${duration}m (${pointsPerInterval} Karma / ${intervalMinutes}m, ${activityConfig.durationRounding || 'proportional'})${
     intensityMultiplier !== 1.0 ? ` × ${intensityMultiplier}x` : ''
-  }${durationBonus > 0 ? ` + ${durationBonus}pt milestone` : ''}`;
+  }${durationBonus > 0 ? ` + ${durationBonus} Karma milestone` : ''}`;
 
   return {
     basePoints,
@@ -340,51 +376,51 @@ export function calculateConsumptionPoints(
   totalCost: number;
   breakdown: string;
 } {
-  if (quantity <= 0) {
+  if (!Number.isFinite(quantity) || quantity <= 0) {
     return { totalCost: 0, breakdown: '0 quantity' };
   }
 
   // Charging Method 1: Fixed cost per logged event
   if (consumptionConfig.chargingMethod === 'fixed_cost') {
-    const cost = consumptionConfig.fixedCost ?? 0;
+    const cost = roundTo2(consumptionConfig.fixedCost ?? 0);
     return {
       totalCost: cost,
-      breakdown: `Fixed cost: ${cost} pts per entry`,
+      breakdown: `Fixed cost: ${cost} Karma per entry`,
     };
   }
 
   // Charging Method 2: Per single item / unit
   if (consumptionConfig.chargingMethod === 'per_unit') {
     const unitRate = consumptionConfig.pointsPerUnit ?? 0;
-    const cost = Math.round(quantity * unitRate * 10) / 10;
+    const cost = roundTo2(quantity * unitRate);
     return {
       totalCost: cost,
-      breakdown: `${quantity} ${consumptionConfig.unitName}${quantity > 1 ? 's' : ''} × ${unitRate} pts`,
+      breakdown: `${quantity} ${consumptionConfig.unitName}${quantity !== 1 ? 's' : ''} × ${unitRate} Karma`,
     };
   }
 
-  // Charging Method 3: Per configurable quantity interval (e.g. 10 pts per 2 units)
+  // Charging Method 3: Per configurable quantity interval (e.g. 10 Karma per 2 units)
   if (consumptionConfig.chargingMethod === 'per_quantity') {
     const qInterval = consumptionConfig.quantityInterval || 1;
     const pointsPerInterval = consumptionConfig.pointsPerQuantityInterval || 0;
     const intervals = quantity / qInterval;
     const effectiveIntervals = applyRounding(intervals, consumptionConfig.intervalRounding || 'proportional');
-    const cost = Math.round(effectiveIntervals * pointsPerInterval * 10) / 10;
+    const cost = roundTo2(effectiveIntervals * pointsPerInterval);
     return {
       totalCost: cost,
-      breakdown: `${quantity} ${consumptionConfig.unitName}${quantity > 1 ? 's' : ''} (${pointsPerInterval} pts per ${qInterval} ${consumptionConfig.unitName})`,
+      breakdown: `${quantity} ${consumptionConfig.unitName}${quantity !== 1 ? 's' : ''} (${pointsPerInterval} Karma per ${qInterval} ${consumptionConfig.unitName})`,
     };
   }
 
-  // Charging Method 4: Per time interval (e.g. 5 pts per 30 minutes)
+  // Charging Method 4: Per time interval (e.g. 5 Karma per 30 minutes)
   const tInterval = consumptionConfig.timeIntervalMinutes || 1;
   const pointsPerInterval = consumptionConfig.pointsPerTimeInterval || 0;
   const intervals = quantity / tInterval;
   const effectiveIntervals = applyRounding(intervals, consumptionConfig.intervalRounding || 'proportional');
-  const cost = Math.round(effectiveIntervals * pointsPerInterval * 10) / 10;
+  const cost = roundTo2(effectiveIntervals * pointsPerInterval);
   return {
     totalCost: cost,
-    breakdown: `${quantity} min (${pointsPerInterval} pts per ${tInterval} min)`,
+    breakdown: `${quantity} min (${pointsPerInterval} Karma per ${tInterval} min)`,
   };
 }
 
@@ -436,15 +472,11 @@ export function validateConsumptionInput(
     return { isValid: false, error: 'Valid date and time is required.' };
   }
 
-  if (typeof quantity !== 'number' || isNaN(quantity) || quantity <= 0) {
+  if (typeof quantity !== 'number' || !Number.isFinite(quantity) || quantity <= 0) {
     return { isValid: false, error: `Quantity must be greater than 0 ${config.unitName}.` };
   }
 
-  if (!config.allowDecimals && !Number.isInteger(quantity)) {
-    return { isValid: false, error: `${config.name} quantity must be a whole integer.` };
-  }
-
-  if (config.minQuantity !== undefined && quantity < config.minQuantity) {
+  if (config.minQuantity !== undefined && config.minQuantity > 0 && quantity < config.minQuantity) {
     return { isValid: false, error: `Minimum quantity is ${config.minQuantity} ${config.unitName}.` };
   }
 
@@ -491,6 +523,28 @@ export function calculateAlcoholMetrics(
 }
 
 /**
+ * Calculate total standard drinks from quantity consumed and configured standardDrinksPerUnit.
+ * Returns undefined if standardDrinksPerUnit is not configured (so historical or unconfigured items
+ * do not have values silently invented).
+ */
+export function calculateStandardDrinks(
+  quantity: number,
+  standardDrinksPerUnit?: number
+): number | undefined {
+  if (
+    typeof standardDrinksPerUnit !== 'number' ||
+    !Number.isFinite(standardDrinksPerUnit) ||
+    standardDrinksPerUnit <= 0 ||
+    typeof quantity !== 'number' ||
+    !Number.isFinite(quantity) ||
+    quantity <= 0
+  ) {
+    return undefined;
+  }
+  return roundTo2(quantity * standardDrinksPerUnit);
+}
+
+/**
  * Calculates current points balance directly from all active transactions.
  * Positive transactions = points earned.
  * Negative transactions = points spent on consumption / adjustments.
@@ -502,7 +556,7 @@ export function calculateLedgerBalance(transactions: LedgerTransaction[]): numbe
     }
     return acc;
   }, 0);
-  return Math.round(sum * 10) / 10;
+  return roundTo2(sum);
 }
 
 /**
@@ -529,7 +583,7 @@ export function calculatePointsEarnedOnDay(
     return acc;
   }, 0);
 
-  return Math.round(sum * 10) / 10;
+  return roundTo2(sum);
 }
 
 /**
@@ -556,7 +610,7 @@ export function calculatePointsSpentOnDay(
     return acc;
   }, 0);
 
-  return Math.round(sum * 10) / 10;
+  return roundTo2(sum);
 }
 
 /**
@@ -687,7 +741,7 @@ export function createConsumptionWithTransaction(params: {
 
   const { totalCost, breakdown } = calculateConsumptionPoints(params.config, params.quantity);
 
-  const desc = `${params.config.name} (${params.quantity} ${params.config.unitName}${params.quantity > 1 ? 's' : ''})`;
+  const desc = `${params.config.name} (${params.quantity} ${params.config.unitName}${params.quantity !== 1 ? 's' : ''})`;
 
   const consumption: ConsumptionRecord = {
     id: consumptionId,

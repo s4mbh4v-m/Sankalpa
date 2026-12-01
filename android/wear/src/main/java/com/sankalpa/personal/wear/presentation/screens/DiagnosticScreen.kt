@@ -179,10 +179,11 @@ private fun DiagCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp),
-        colors = CardDefaults.cardColors(
-            backgroundColor = SurfaceDark,
-            contentColor = TextPrimary
-        )
+        backgroundPainter = CardDefaults.cardBackgroundPainter(
+            startBackgroundColor = SurfaceDark,
+            endBackgroundColor = SurfaceDark
+        ),
+        contentColor = TextPrimary
     ) {
         Column(modifier = Modifier.padding(4.dp)) {
             Text(

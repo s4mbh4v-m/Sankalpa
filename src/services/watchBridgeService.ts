@@ -18,6 +18,7 @@ import {
 import {
   calculateAlcoholMetrics,
   calculateLedgerBalance,
+  calculateStandardDrinks,
   createActivityWithTransaction,
   createConsumptionWithTransaction,
   validateActivityInput,
@@ -105,6 +106,7 @@ export interface WatchConfigPayload {
     minQuantity?: number;
     maxQuantity?: number;
     hasAlcoholDetails?: boolean;
+    standardDrinksPerUnit?: number;
   }>;
   intensityMultipliers: Record<string, number>;
   bonusRules: {
@@ -353,6 +355,7 @@ class WatchBridgeService {
         minQuantity: c.minQuantity,
         maxQuantity: c.maxQuantity,
         hasAlcoholDetails: c.hasAlcoholDetails,
+        standardDrinksPerUnit: c.standardDrinksPerUnit,
       }));
 
     const payload: WatchConfigPayload = {
@@ -546,10 +549,15 @@ class WatchBridgeService {
 
       let pureAlcoholGrams: number | undefined;
       let standardUnits: number | undefined;
+      if (config.category === 'alcohol' && config.standardDrinksPerUnit !== undefined && config.standardDrinksPerUnit > 0) {
+        standardUnits = calculateStandardDrinks(quantity, config.standardDrinksPerUnit);
+      }
       if (config.hasAlcoholDetails && payload.volumeMl && payload.abv) {
         const metrics = calculateAlcoholMetrics(quantity, payload.volumeMl, payload.abv);
         pureAlcoholGrams = metrics.pureAlcoholGrams;
-        standardUnits = metrics.standardUnits;
+        if (standardUnits === undefined) {
+          standardUnits = metrics.standardUnits;
+        }
       }
 
       const { consumption, transaction } = createConsumptionWithTransaction({

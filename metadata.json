@@ -1,6 +1,6 @@
 {
   "name": "SANKALPA",
-  "description": "A personal operating system for self-mastery, intention, discipline, and temptation ledger with offline-first local storage and points engine.",
+  "description": "A personal operating system for self-mastery, intention, discipline, and temptation ledger with offline-first local storage and Karma engine.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

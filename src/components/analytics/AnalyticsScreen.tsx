@@ -17,16 +17,29 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { SankalpaEmblem } from '../common/SankalpaEmblem';
+import { roundTo2 } from '../../engine/pointsEngine';
+import {
+  getAlcoholConfigStatus,
+  isAlcoholConsumptionRecord,
+  summarizeAlcoholRecordIntoBucket,
+} from '../../utils/alcoholInsights';
 
 type TimeRange = '7d' | '14d' | '30d';
 
+function toLocalDateKey(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const AnalyticsScreen: React.FC = () => {
-  const { activities, consumptions, transactions } = useLedger();
+  const { activities, consumptions, transactions, settings } = useLedger();
   const [range, setRange] = useState<TimeRange>('7d');
 
   const daysCount = range === '7d' ? 7 : range === '14d' ? 14 : 30;
 
-  // Generate date buckets for the last N days
+  // Generate date buckets for the last N days in local time
   const dateBuckets = useMemo(() => {
     const list: { key: string; label: string; date: Date }[] = [];
     const today = new Date();
@@ -35,12 +48,17 @@ export const AnalyticsScreen: React.FC = () => {
     for (let i = daysCount - 1; i >= 0; i--) {
       const d = new Date(today);
       d.setDate(d.getDate() - i);
-      const key = d.toISOString().slice(0, 10);
+      const key = toLocalDateKey(d);
       const label = d.toLocaleDateString([], { weekday: 'narrow', month: 'numeric', day: 'numeric' });
       list.push({ key, label, date: d });
     }
     return list;
   }, [daysCount]);
+
+  const alcoholConfigStatus = useMemo(
+    () => getAlcoholConfigStatus(settings.consumptionTypes),
+    [settings.consumptionTypes]
+  );
 
   // Aggregate stats per day bucket
   const aggregatedData = useMemo(() => {
@@ -52,6 +70,9 @@ export const AnalyticsScreen: React.FC = () => {
         cigarettes: number;
         alcoholUnits: number;
         alcoholVolume: number;
+        alcoholLogCount: number;
+        trackedAlcoholLogs: number;
+        untrackedAlcoholLogs: number;
       }
     >();
 
@@ -62,13 +83,28 @@ export const AnalyticsScreen: React.FC = () => {
         cigarettes: 0,
         alcoholUnits: 0,
         alcoholVolume: 0,
+        alcoholLogCount: 0,
+        trackedAlcoholLogs: 0,
+        untrackedAlcoholLogs: 0,
       });
     });
+
+    const smokingTypeIds = new Set(
+      settings.consumptionTypes.filter((t) => t.category === 'smoking').map((t) => t.id)
+    );
+    const alcoholTypeIds = new Set(
+      settings.consumptionTypes.filter((t) => t.category === 'alcohol').map((t) => t.id)
+    );
+
+    const getKey = (ts: string) => {
+      const parsed = new Date(ts);
+      return Number.isNaN(parsed.getTime()) ? ts.slice(0, 10) : toLocalDateKey(parsed);
+    };
 
     // Activities & Transactions
     transactions.forEach((tx) => {
       if (tx.status === 'active' && tx.points > 0) {
-        const key = tx.timestamp.slice(0, 10);
+        const key = getKey(tx.timestamp);
         const existing = map.get(key);
         if (existing) {
           existing.points += tx.points;
@@ -77,7 +113,7 @@ export const AnalyticsScreen: React.FC = () => {
     });
 
     activities.forEach((act) => {
-      const key = act.timestamp.slice(0, 10);
+      const key = getKey(act.timestamp);
       const existing = map.get(key);
       if (existing && act.durationMinutes) {
         existing.durationMinutes += act.durationMinutes;
@@ -86,14 +122,19 @@ export const AnalyticsScreen: React.FC = () => {
 
     // Consumptions
     consumptions.forEach((c) => {
-      const key = c.timestamp.slice(0, 10);
+      const key = getKey(c.timestamp);
       const existing = map.get(key);
       if (existing) {
-        if (c.typeId === 'cigarette' || c.category === 'cigarette') {
+        if (
+          c.typeId === 'cigarette' ||
+          c.category === 'cigarette' ||
+          c.category === 'smoking' ||
+          smokingTypeIds.has(c.typeId)
+        ) {
           existing.cigarettes += c.quantity;
-        } else if (c.typeId === 'alcohol' || c.category === 'alcohol') {
-          existing.alcoholUnits += c.standardUnits || 0;
-          existing.alcoholVolume += (c.volumeMl || 330) * c.quantity;
+        } else if (isAlcoholConsumptionRecord(c, alcoholTypeIds)) {
+          // Only aggregate recorded standardUnits (never invent for historical/unconfigured records)
+          summarizeAlcoholRecordIntoBucket(existing, c);
         }
       }
     });
@@ -105,13 +146,20 @@ export const AnalyticsScreen: React.FC = () => {
         cigarettes: 0,
         alcoholUnits: 0,
         alcoholVolume: 0,
+        alcoholLogCount: 0,
+        trackedAlcoholLogs: 0,
+        untrackedAlcoholLogs: 0,
       };
       return {
         ...b,
         ...val,
+        points: roundTo2(val.points),
+        cigarettes: roundTo2(val.cigarettes),
+        alcoholUnits: roundTo2(val.alcoholUnits),
+        alcoholVolume: Math.round(val.alcoholVolume),
       };
     });
-  }, [dateBuckets, transactions, activities, consumptions]);
+  }, [dateBuckets, transactions, activities, consumptions, settings.consumptionTypes]);
 
   // Totals & Averages for selected timeframe
   const metrics = useMemo(() => {
@@ -123,6 +171,9 @@ export const AnalyticsScreen: React.FC = () => {
     let smokeFreeDays = 0;
     let alcoholFreeDays = 0;
     let activeDays = 0;
+    let alcoholLogCount = 0;
+    let trackedAlcoholLogs = 0;
+    let untrackedAlcoholLogs = 0;
 
     aggregatedData.forEach((d) => {
       totalPoints += d.points;
@@ -130,23 +181,32 @@ export const AnalyticsScreen: React.FC = () => {
       totalCigs += d.cigarettes;
       totalUnits += d.alcoholUnits;
       totalVol += d.alcoholVolume;
+      alcoholLogCount += d.alcoholLogCount;
+      trackedAlcoholLogs += d.trackedAlcoholLogs;
+      untrackedAlcoholLogs += d.untrackedAlcoholLogs;
 
       if (d.cigarettes === 0) smokeFreeDays++;
-      if (d.alcoholUnits === 0) alcoholFreeDays++;
+      if (d.alcoholLogCount === 0) alcoholFreeDays++;
       if (d.durationMinutes > 0) activeDays++;
     });
 
+    const cleanCigs = roundTo2(totalCigs);
+    const cleanUnits = roundTo2(totalUnits);
+
     return {
-      totalPoints,
+      totalPoints: roundTo2(totalPoints),
       totalMinutes,
       totalHours: (totalMinutes / 60).toFixed(1),
-      totalCigs,
-      avgCigsPerDay: (totalCigs / daysCount).toFixed(1),
-      totalUnits: totalUnits.toFixed(1),
-      totalVol,
+      totalCigs: cleanCigs,
+      avgCigsPerDay: (cleanCigs / daysCount).toFixed(1),
+      totalUnits: cleanUnits.toFixed(1),
+      totalVol: Math.round(totalVol),
       smokeFreeDays,
       alcoholFreeDays,
       activeDays,
+      alcoholLogCount,
+      trackedAlcoholLogs,
+      untrackedAlcoholLogs,
     };
   }, [aggregatedData, daysCount]);
 
@@ -156,7 +216,7 @@ export const AnalyticsScreen: React.FC = () => {
     activities.forEach((a) => {
       const existing = dist.get(a.typeName) || { name: a.typeName, count: 0, points: 0, mins: 0 };
       existing.count++;
-      existing.points += a.pointsEarned;
+      existing.points = roundTo2(existing.points + a.pointsEarned);
       existing.mins += a.durationMinutes || 0;
       dist.set(a.typeName, existing);
     });
@@ -176,8 +236,8 @@ export const AnalyticsScreen: React.FC = () => {
         pointsSpent: 0,
       };
       existing.count++;
-      existing.quantity += c.quantity;
-      existing.pointsSpent += c.pointsCharged || 0;
+      existing.quantity = roundTo2(existing.quantity + c.quantity);
+      existing.pointsSpent = roundTo2(existing.pointsSpent + (c.pointsCharged || 0));
       dist.set(name, existing);
     });
     return Array.from(dist.values()).sort((a, b) => b.pointsSpent - a.pointsSpent);
@@ -218,11 +278,11 @@ export const AnalyticsScreen: React.FC = () => {
 
       {/* KPI Headline Badges */}
       <div className="grid grid-cols-3 gap-2.5">
-        {/* Virtuous Points Metric */}
+        {/* Virtuous Karma Metric */}
         <div className="virtuous-gradient-card rounded-2xl p-3 text-center shadow-md">
           <p className="text-[11px] text-[#C6A45C] font-bold uppercase tracking-wider font-serif flex items-center justify-center gap-1">
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Virtue</span>
+            <span>Punya Karma</span>
           </p>
           <p className="text-xl font-bold text-[#F2EBDD] font-mono tabular-nums mt-1">
             +{metrics.totalPoints}
@@ -251,7 +311,15 @@ export const AnalyticsScreen: React.FC = () => {
           <p className="text-xl font-bold text-[#E9E0DB] font-mono tabular-nums mt-1">
             {metrics.alcoholFreeDays}/{daysCount}
           </p>
-          <p className="text-[10px] text-[#9a858d] mt-0.5">{metrics.totalUnits} units</p>
+          <p className="text-[10px] text-[#9a858d] mt-0.5">
+            {metrics.trackedAlcoholLogs === 0 && metrics.untrackedAlcoholLogs > 0
+              ? `${metrics.untrackedAlcoholLogs} untracked`
+              : metrics.untrackedAlcoholLogs > 0
+              ? `${metrics.totalUnits} units + ${metrics.untrackedAlcoholLogs} untracked`
+              : metrics.alcoholLogCount === 0 && alcoholConfigStatus.unconfiguredConfigs.length > 0
+              ? 'Std drinks unconfigured'
+              : `${metrics.totalUnits} std drinks`}
+          </p>
         </div>
       </div>
 
@@ -261,7 +329,7 @@ export const AnalyticsScreen: React.FC = () => {
           <div className="flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-[#C6A45C]" />
             <h3 className="text-xs font-bold text-[#F2EBDD] font-serif uppercase tracking-wider">
-              Daily Discipline Points
+              Daily Discipline Karma
             </h3>
           </div>
           <span className="text-xs text-[#C6A45C] font-mono font-bold tabular-nums">
@@ -277,7 +345,7 @@ export const AnalyticsScreen: React.FC = () => {
               <div key={d.key} className="flex-1 flex flex-col items-center gap-1 h-full justify-end group relative">
                 {/* Tooltip */}
                 <div className="absolute -top-7 hidden group-hover:flex bg-[#201a14] border border-[#C6A45C]/40 text-[10px] text-[#F2EBDD] px-1.5 py-0.5 rounded shadow-lg pointer-events-none whitespace-nowrap z-10 font-mono">
-                  {d.points} pts ({d.durationMinutes}m)
+                  {d.points} Karma ({d.durationMinutes}m)
                 </div>
 
                 <div
@@ -340,26 +408,40 @@ export const AnalyticsScreen: React.FC = () => {
 
       {/* CHART 3: Alcohol Units Trend */}
       <div className="shadow-gradient-card rounded-3xl p-5 shadow-lg space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Wine className="w-4 h-4 text-[#E77A56]" />
             <h3 className="text-xs font-bold text-[#E9E0DB] font-serif uppercase tracking-wider">
               Alcohol Standard Drinks
             </h3>
           </div>
-          <span className="text-xs text-[#E77A56] font-mono font-bold tabular-nums">
-            {metrics.totalUnits} units ({metrics.totalVol}ml)
+          <span className="text-xs text-[#E77A56] font-mono font-bold tabular-nums text-right">
+            {metrics.trackedAlcoholLogs === 0 && metrics.untrackedAlcoholLogs > 0
+              ? `${metrics.untrackedAlcoholLogs} untracked log${metrics.untrackedAlcoholLogs > 1 ? 's' : ''}`
+              : `${metrics.totalUnits} std drinks${metrics.totalVol > 0 ? ` (${metrics.totalVol}ml)` : ''}`}
+            {metrics.trackedAlcoholLogs > 0 && metrics.untrackedAlcoholLogs > 0
+              ? ` · +${metrics.untrackedAlcoholLogs} untracked`
+              : ''}
           </span>
         </div>
 
         <div className="h-28 pt-3 flex items-end gap-1.5 sm:gap-2 justify-between border-b border-[#2b1720] pb-2">
           {aggregatedData.map((d) => {
+            const hasOnlyUntracked = d.alcoholUnits === 0 && d.untrackedAlcoholLogs > 0;
             const heightPercent =
-              d.alcoholUnits === 0 ? 3 : Math.max(8, Math.round((d.alcoholUnits / maxDayUnits) * 100));
+              d.alcoholUnits > 0
+                ? Math.max(8, Math.round((d.alcoholUnits / maxDayUnits) * 100))
+                : hasOnlyUntracked
+                ? 12
+                : 3;
             return (
               <div key={d.key} className="flex-1 flex flex-col items-center gap-1 h-full justify-end group relative">
                 <div className="absolute -top-7 hidden group-hover:flex bg-[#231218] border border-[#C94750]/40 text-[10px] text-[#E77A56] px-1.5 py-0.5 rounded shadow-lg pointer-events-none whitespace-nowrap z-10 font-mono">
-                  {d.alcoholUnits} units ({d.alcoholVolume}ml)
+                  {hasOnlyUntracked
+                    ? `${d.untrackedAlcoholLogs} untracked log${d.untrackedAlcoholLogs > 1 ? 's' : ''} (units unconfigured)`
+                    : d.untrackedAlcoholLogs > 0
+                    ? `${d.alcoholUnits} std drinks · +${d.untrackedAlcoholLogs} untracked`
+                    : `${d.alcoholUnits} std drinks${d.alcoholVolume > 0 ? ` (${d.alcoholVolume}ml)` : ''}`}
                 </div>
 
                 <div
@@ -367,6 +449,8 @@ export const AnalyticsScreen: React.FC = () => {
                   className={`w-full max-w-[20px] rounded-t-md transition-all ${
                     d.alcoholUnits > 0
                       ? 'bg-gradient-to-t from-[#6e231d] to-[#E77A56] hover:brightness-125 shadow-[0_0_8px_rgba(231,122,86,0.25)]'
+                      : hasOnlyUntracked
+                      ? 'bg-[#2a1a1d] border border-dashed border-[#E77A56]/70'
                       : 'bg-[#1b1216]'
                   }`}
                 />
@@ -377,12 +461,28 @@ export const AnalyticsScreen: React.FC = () => {
             );
           })}
         </div>
+
+        {(alcoholConfigStatus.unconfiguredConfigs.length > 0 || metrics.untrackedAlcoholLogs > 0) && (
+          <div className="p-2.5 rounded-xl bg-[#211319]/80 border border-[#C94750]/30 text-[11px] text-[#cbb7bf] space-y-1">
+            {alcoholConfigStatus.unconfiguredConfigs.length > 0 && (
+              <p>
+                <span className="text-amber-300 font-semibold">Unconfigured alcohol item(s):</span>{' '}
+                {alcoholConfigStatus.unconfiguredConfigs.map((c) => c.name).join(', ')}. Configure Standard Drinks per unit in Altar to track units for new entries.
+              </p>
+            )}
+            {metrics.untrackedAlcoholLogs > 0 && (
+              <p>
+                {metrics.untrackedAlcoholLogs} logged alcohol entr{metrics.untrackedAlcoholLogs === 1 ? 'y has' : 'ies have'} no recorded standard-drink units (historical or unconfigured) and {metrics.untrackedAlcoholLogs === 1 ? 'is' : 'are'} excluded from unit totals without estimation.
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Virtuous Disciplines Breakdown List */}
       <div className="virtuous-gradient-card rounded-2xl p-4 shadow-md">
         <h3 className="text-xs font-bold text-[#F2EBDD] font-serif uppercase tracking-wider mb-3 pb-2 border-b border-[#2d251d]">
-          Willpower Earned by Discipline
+          Karma Earned by Discipline
         </h3>
         {activityDistribution.length === 0 ? (
           <p className="text-xs text-[#8e8578] py-3 text-center italic">No discipline sessions inscribed yet.</p>
@@ -397,7 +497,7 @@ export const AnalyticsScreen: React.FC = () => {
                   </span>
                 </div>
                 <span className="font-mono font-bold text-[#C6A45C] tabular-nums">
-                  +{item.points} pts
+                  +{item.points} Karma
                 </span>
               </div>
             ))}
@@ -408,7 +508,7 @@ export const AnalyticsScreen: React.FC = () => {
       {/* Shadow Categories Breakdown List */}
       <div className="shadow-gradient-card rounded-2xl p-4 shadow-md">
         <h3 className="text-xs font-bold text-[#E9E0DB] font-serif uppercase tracking-wider mb-3 pb-2 border-b border-[#2b1720]">
-          Points Incurred by Indulgence
+          Karma Deducted by Indulgence
         </h3>
         {consumptionDistribution.length === 0 ? (
           <p className="text-xs text-[#8e7a83] py-3 text-center italic">No indulgences logged yet.</p>
@@ -419,11 +519,11 @@ export const AnalyticsScreen: React.FC = () => {
                 <div>
                   <span className="font-semibold text-[#E9E0DB] font-serif">{item.name}</span>
                   <span className="text-[10px] text-[#8e7a83] ml-2">
-                    {item.quantity} {item.unitName}{item.quantity > 1 ? 's' : ''} ({item.count} logs)
+                    {item.quantity} {item.unitName}{item.quantity !== 1 ? 's' : ''} ({item.count} logs)
                   </span>
                 </div>
                 <span className="font-mono font-bold text-[#C94750] tabular-nums">
-                  -{item.pointsSpent} pts
+                  -{item.pointsSpent} Karma
                 </span>
               </div>
             ))}

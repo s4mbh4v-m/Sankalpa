@@ -13,6 +13,8 @@ import {
   calculateActivityPoints,
   calculateConsumptionPoints,
   calculateAlcoholMetrics,
+  calculateStandardDrinks,
+  roundTo2,
 } from '../../engine/pointsEngine';
 import {
   Sparkles,
@@ -97,7 +99,22 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
     );
   }, [enabledConsumptions, selectedConsumptionId, settings.consumptionTypes]);
 
-  const [consumptionQuantity, setConsumptionQuantity] = useState<number>(1);
+  const [consumptionQuantityText, setConsumptionQuantityText] = useState<string>('1');
+  const parsedConsumptionQuantity = useMemo(() => {
+    const trimmed = consumptionQuantityText.trim();
+    if (!trimmed) return NaN;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }, [consumptionQuantityText]);
+  const consumptionQuantity =
+    Number.isFinite(parsedConsumptionQuantity) && parsedConsumptionQuantity > 0
+      ? parsedConsumptionQuantity
+      : 0;
+
+  const setConsumptionQuantityValue = (val: number) => {
+    setConsumptionQuantityText(String(roundTo2(val)));
+  };
+
   const [consumptionTime, setConsumptionTime] = useState<string>(
     new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16)
   );
@@ -108,7 +125,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
   const [drinkType, setDrinkType] = useState<AlcoholDrinkType>('beer');
   const [volumeMl, setVolumeMl] = useState<number>(330);
   const [abv, setAbv] = useState<number>(5.0);
-  const [showAlcoholFields, setShowAlcoholFields] = useState(true);
+  const [showAlcoholFields, setShowAlcoholFields] = useState(false);
   const [consumptionError, setConsumptionError] = useState<string | null>(null);
 
   // Live points computation for activity
@@ -131,9 +148,18 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
     return calculateConsumptionPoints(selectedConsumptionConfig, consumptionQuantity);
   }, [selectedConsumptionConfig, consumptionQuantity]);
 
+  // Live standard drinks calculation for alcohol category
+  const liveStandardDrinks = useMemo(() => {
+    if (selectedConsumptionConfig?.category !== 'alcohol') return undefined;
+    return calculateStandardDrinks(
+      consumptionQuantity,
+      selectedConsumptionConfig.standardDrinksPerUnit
+    );
+  }, [selectedConsumptionConfig, consumptionQuantity]);
+
   // Live alcohol computation if applicable
   const liveAlcoholMetrics = useMemo(() => {
-    if (!selectedConsumptionConfig?.hasAlcoholDetails || !volumeMl || !abv) return null;
+    if (!selectedConsumptionConfig?.hasAlcoholDetails || !volumeMl || !abv || consumptionQuantity <= 0) return null;
     return calculateAlcoholMetrics(consumptionQuantity, volumeMl, abv);
   }, [selectedConsumptionConfig, consumptionQuantity, volumeMl, abv]);
 
@@ -164,10 +190,15 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
     e.preventDefault();
     setConsumptionError(null);
 
+    if (!Number.isFinite(parsedConsumptionQuantity) || parsedConsumptionQuantity <= 0) {
+      setConsumptionError(`Quantity must be greater than 0 ${selectedConsumptionConfig?.unitName || 'unit'}.`);
+      return;
+    }
+
     const timestampISO = new Date(consumptionTime).toISOString();
     const result = await addConsumption({
       typeId: selectedConsumptionConfig.id,
-      quantity: consumptionQuantity,
+      quantity: parsedConsumptionQuantity,
       timestamp: timestampISO,
       drinkType: selectedConsumptionConfig.hasAlcoholDetails && showAlcoholFields ? drinkType : undefined,
       volumeMl: selectedConsumptionConfig.hasAlcoholDetails && showAlcoholFields ? volumeMl : undefined,
@@ -180,7 +211,11 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
       setConsumptionError(result.error || 'Failed to log consumption');
     } else {
       setConsumptionNotes('');
-      setConsumptionQuantity(selectedConsumptionConfig.minQuantity || 1);
+      setConsumptionQuantityValue(
+        selectedConsumptionConfig.minQuantity && selectedConsumptionConfig.minQuantity > 1
+          ? selectedConsumptionConfig.minQuantity
+          : 1
+      );
     }
   };
 
@@ -236,7 +271,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
               <span className="text-3xl font-extrabold text-[#F2EBDD] font-mono tabular-nums">
                 +{liveActivityPoints.totalPoints}
               </span>
-              <span className="text-xs text-[#C6A45C] block font-serif tracking-wider">points</span>
+              <span className="text-xs text-[#C6A45C] block font-serif tracking-wider">Karma</span>
             </div>
           </div>
 
@@ -256,11 +291,11 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                 const isSelected = selectedActivityId === type.id;
                 let methodBadge = '';
                 if (type.calculationMethod === 'duration') {
-                  methodBadge = `${type.pointsPerDurationInterval} pts / ${type.durationIntervalMinutes}m`;
+                  methodBadge = `${type.pointsPerDurationInterval} Karma / ${type.durationIntervalMinutes}m`;
                 } else if (type.calculationMethod === 'repetition') {
-                  methodBadge = `${type.pointsPerRepetitionInterval} pts / ${type.repetitionIntervalCount} reps`;
+                  methodBadge = `${type.pointsPerRepetitionInterval} Karma / ${type.repetitionIntervalCount} reps`;
                 } else {
-                  methodBadge = `${type.fixedPoints} pts flat`;
+                  methodBadge = `${type.fixedPoints} Karma flat`;
                 }
 
                 return (
@@ -291,7 +326,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                     Duration (Minutes)
                   </label>
                   <p className="text-[10px] text-[#A69B89]">
-                    Interval: {selectedActivityConfig.durationIntervalMinutes}m ({selectedActivityConfig.pointsPerDurationInterval} pts)
+                    Interval: {selectedActivityConfig.durationIntervalMinutes}m ({selectedActivityConfig.pointsPerDurationInterval} Karma)
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -384,7 +419,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                     Repetitions Completed
                   </label>
                   <p className="text-[10px] text-[#A69B89]">
-                    Rule: {selectedActivityConfig.pointsPerRepetitionInterval} pts per {selectedActivityConfig.repetitionIntervalCount} reps
+                    Rule: {selectedActivityConfig.pointsPerRepetitionInterval} Karma per {selectedActivityConfig.repetitionIntervalCount} reps
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -448,7 +483,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                 <p className="font-bold text-[#F2EBDD] font-serif">{selectedActivityConfig.name}</p>
                 <p className="text-[#A69B89] mt-0.5">
                   Fixed reward activity. Neither duration nor repetitions are required — logging will award a flat{' '}
-                  <strong className="text-[#C6A45C] font-semibold">{selectedActivityConfig.fixedPoints} points</strong>.
+                  <strong className="text-[#C6A45C] font-semibold">{selectedActivityConfig.fixedPoints} Karma</strong>.
                 </p>
               </div>
             </div>
@@ -493,7 +528,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
             className="w-full min-h-[52px] bg-gradient-to-r from-[#C6A45C] via-[#b5924b] to-[#82683A] hover:brightness-110 active:scale-[0.98] text-[#14120f] font-serif font-bold tracking-wider text-sm rounded-2xl shadow-lg shadow-[#C6A45C]/20 flex items-center justify-center gap-2 transition-all uppercase"
           >
             <Check className="w-4 h-4 stroke-[2.5]" />
-            <span>Inscribe Punya Act (+{liveActivityPoints.totalPoints} pts)</span>
+            <span>Inscribe Punya Act (+{liveActivityPoints.totalPoints} Karma)</span>
           </button>
         </form>
       )}
@@ -519,7 +554,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
               <span className="text-3xl font-extrabold text-[#C94750] font-mono tabular-nums">
                 -{liveConsumptionCost.totalCost}
               </span>
-              <span className="text-xs text-[#E77A56] block font-serif tracking-wider">points</span>
+              <span className="text-xs text-[#E77A56] block font-serif tracking-wider">Karma</span>
             </div>
           </div>
 
@@ -532,7 +567,7 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                   Negative Balance Notice
                 </p>
                 <p className="text-[#c4b5bb] text-[11px] mt-0.5 leading-normal">
-                  Your current balance ({totalPointsBalance} pts) will transition to negative ({totalPointsBalance - liveConsumptionCost.totalCost} pts). This will be inscribed honestly in your ledger.
+                  Your current Karma balance ({totalPointsBalance} Karma) will transition to negative ({totalPointsBalance - liveConsumptionCost.totalCost} Karma). This will be inscribed honestly in your ledger.
                 </p>
               </div>
             </div>
@@ -554,13 +589,13 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                 const isSelected = selectedConsumptionId === type.id;
                 let rateDesc = '';
                 if (type.chargingMethod === 'fixed_cost') {
-                  rateDesc = `${type.fixedCost} pts flat`;
+                  rateDesc = `${type.fixedCost} Karma flat`;
                 } else if (type.chargingMethod === 'per_unit') {
-                  rateDesc = `${type.pointsPerUnit} pts / ${type.unitName}`;
+                  rateDesc = `${type.pointsPerUnit} Karma / ${type.unitName}`;
                 } else if (type.chargingMethod === 'per_quantity') {
-                  rateDesc = `${type.pointsPerQuantityInterval} pts / ${type.quantityInterval} ${type.unitName}`;
+                  rateDesc = `${type.pointsPerQuantityInterval} Karma / ${type.quantityInterval} ${type.unitName}`;
                 } else {
-                  rateDesc = `${type.pointsPerTimeInterval} pts / ${type.timeIntervalMinutes}m`;
+                  rateDesc = `${type.pointsPerTimeInterval} Karma / ${type.timeIntervalMinutes}m`;
                 }
 
                 return (
@@ -569,7 +604,10 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
                     key={type.id}
                     onClick={() => {
                       setSelectedConsumptionId(type.id);
-                      setConsumptionQuantity(type.minQuantity || 1);
+                      setConsumptionError(null);
+                      setConsumptionQuantityValue(
+                        type.minQuantity && type.minQuantity > 1 ? type.minQuantity : 1
+                      );
                     }}
                     className={`min-h-[52px] p-2.5 text-xs rounded-xl border text-left transition-all ${
                       isSelected
@@ -585,26 +623,29 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
             </div>
           </div>
 
-          {/* Quantity Selector: supports multiple units in a single entry */}
+          {/* Quantity Selector: supports fractional (< 1), decimal, and multiple units in a single entry */}
           <div className="shadow-gradient-card rounded-2xl p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <label className="text-xs font-bold text-[#E9E0DB] font-serif uppercase tracking-wider block">
                   Quantity ({selectedConsumptionConfig?.unitName}s)
                 </label>
                 <p className="text-[11px] text-[#9a858d]">
-                  Record single or multiple units in one entry
+                  Supports fractional (e.g. 0.25, 0.5) or multiple units
                 </p>
               </div>
 
               {/* Quick preset chips */}
-              <div className="flex items-center gap-1.5">
-                {[1, 2, 3, 5].map((n) => (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[0.25, 0.5, 1, 2, 5].map((n) => (
                   <button
                     key={n}
                     type="button"
-                    onClick={() => setConsumptionQuantity(n)}
-                    className={`px-3 py-1 text-xs font-medium rounded-lg border transition-colors ${
+                    onClick={() => {
+                      setConsumptionError(null);
+                      setConsumptionQuantityValue(n);
+                    }}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors ${
                       consumptionQuantity === n
                         ? 'bg-[#C94750] border-[#E77A56] text-white font-bold shadow'
                         : 'bg-[#1b1216] border-[#311c25] text-[#bdaab1] hover:bg-[#25181e]'
@@ -619,11 +660,15 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
             <div className="flex items-center gap-3">
               <button
                 type="button"
-                onClick={() =>
-                  setConsumptionQuantity((prev) =>
-                    Math.max(selectedConsumptionConfig?.minQuantity || 1, prev - 1)
-                  )
-                }
+                onClick={() => {
+                  const current = consumptionQuantity > 0 ? consumptionQuantity : 1;
+                  const next =
+                    current > 1
+                      ? roundTo2(Math.max(1, current - 1))
+                      : roundTo2(Math.max(0.25, current - 0.25));
+                  setConsumptionError(null);
+                  setConsumptionQuantityValue(next);
+                }}
                 className="w-12 h-12 rounded-xl bg-[#201217] border border-[#3b1d28] flex items-center justify-center text-[#c4b2b9] hover:text-[#E9E0DB] active:scale-95 transition"
                 aria-label="Decrease quantity"
               >
@@ -633,28 +678,58 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
               <div className="flex-1">
                 <input
                   type="number"
-                  step={selectedConsumptionConfig?.allowDecimals ? '0.1' : '1'}
-                  min={selectedConsumptionConfig?.minQuantity || 1}
+                  inputMode="decimal"
+                  step="any"
+                  min="0"
                   max={selectedConsumptionConfig?.maxQuantity || 1000}
-                  value={consumptionQuantity}
-                  onChange={(e) =>
-                    setConsumptionQuantity(
-                      parseFloat(e.target.value) || selectedConsumptionConfig?.minQuantity || 1
-                    )
-                  }
+                  value={consumptionQuantityText}
+                  onChange={(e) => {
+                    setConsumptionError(null);
+                    setConsumptionQuantityText(e.target.value);
+                  }}
+                  placeholder="0.5"
                   className="w-full h-12 bg-[#120b0e] border border-[#301721] rounded-xl px-4 text-center font-mono text-2xl font-bold text-[#E9E0DB] focus:outline-none focus:border-[#C94750]"
                 />
               </div>
 
               <button
                 type="button"
-                onClick={() => setConsumptionQuantity((prev) => prev + 1)}
+                onClick={() => {
+                  const current = consumptionQuantity > 0 ? consumptionQuantity : 0;
+                  const next =
+                    current < 1
+                      ? roundTo2(Math.min(1, current + 0.25))
+                      : roundTo2(current + 1);
+                  setConsumptionError(null);
+                  setConsumptionQuantityValue(next);
+                }}
                 className="w-12 h-12 rounded-xl bg-[#201217] border border-[#3b1d28] flex items-center justify-center text-[#c4b2b9] hover:text-[#E9E0DB] active:scale-95 transition"
                 aria-label="Increase quantity"
               >
                 <Plus className="w-4 h-4" />
               </button>
             </div>
+
+            {selectedConsumptionConfig?.category === 'alcohol' && (
+              <div className="pt-2.5 border-t border-[#291720] flex items-center justify-between text-xs">
+                <span className="text-[#c4b2b9] flex items-center gap-1.5">
+                  <Wine className="w-3.5 h-3.5 text-[#E77A56]" />
+                  <span>Standard Drinks</span>
+                </span>
+                {liveStandardDrinks !== undefined ? (
+                  <span className="font-mono font-bold text-[#E77A56]">
+                    {liveStandardDrinks} std drink{liveStandardDrinks !== 1 ? 's' : ''}{' '}
+                    <span className="text-[10px] font-normal text-[#9c868f]">
+                      ({consumptionQuantity} × {selectedConsumptionConfig.standardDrinksPerUnit})
+                    </span>
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-amber-300/90 italic">
+                    Unconfigured — set Standard Drinks in Altar
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Optional Alcohol Fields (Only if category enables alcohol details!) */}
@@ -809,8 +884,8 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
           >
             <PapaSymbol size={16} color="#FFF8EE" />
             <span>
-              Inscribe {consumptionQuantity} {selectedConsumptionConfig?.unitName}
-              {consumptionQuantity > 1 ? 's' : ''} (-{liveConsumptionCost.totalCost} pts)
+              Inscribe {consumptionQuantityText.trim() || '0'} {selectedConsumptionConfig?.unitName}
+              {consumptionQuantity !== 1 ? 's' : ''} (-{liveConsumptionCost.totalCost} Karma)
             </span>
           </button>
         </form>

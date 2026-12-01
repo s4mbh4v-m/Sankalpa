@@ -96,7 +96,7 @@ fun TypeSelectionScreen(
                             val subtitle = when (item.calculationMethod) {
                                 "duration" -> "${item.intervalStep}m intervals"
                                 "repetition" -> "${item.intervalStep} reps intervals"
-                                "fixed", "fixed_cost" -> "Flat ${item.fixedPoints.toInt()} pts"
+                                "fixed", "fixed_cost" -> "Flat ${item.fixedPoints.toInt()} Karma"
                                 "per_unit" -> "per ${item.unitName}"
                                 "per_interval" -> "${item.intervalStep}m intervals"
                                 else -> item.unitName

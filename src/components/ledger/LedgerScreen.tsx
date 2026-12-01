@@ -21,7 +21,7 @@ import {
   Flame,
   Sparkles,
 } from 'lucide-react';
-import { putIntoStore, STORES } from '../../db/indexedDB';
+import { sortByTimestampDesc } from '../../engine/pointsEngine';
 import { SankalpaEmblem } from '../common/SankalpaEmblem';
 
 export const LedgerScreen: React.FC = () => {
@@ -32,6 +32,7 @@ export const LedgerScreen: React.FC = () => {
     reverseTransactionAction,
     deleteTransaction,
     recalculateTransaction,
+    addManualAdjustment,
     showToast,
   } = useLedger();
 
@@ -54,9 +55,9 @@ export const LedgerScreen: React.FC = () => {
   const [manualDesc, setManualDesc] = useState<string>('');
   const [manualNotes, setManualNotes] = useState<string>('');
 
-  // Filtered transactions
+  // Filtered transactions (newest-first chronological order)
   const filteredTransactions = useMemo(() => {
-    return transactions.filter((tx) => {
+    const filtered = transactions.filter((tx) => {
       // Status
       if (statusFilter !== 'all' && tx.status !== statusFilter) return false;
       // Type
@@ -71,6 +72,7 @@ export const LedgerScreen: React.FC = () => {
       }
       return true;
     });
+    return sortByTimestampDesc(filtered);
   }, [transactions, statusFilter, typeFilter, searchQuery]);
 
   const activeCount = transactions.filter((t) => t.status === 'active').length;
@@ -134,25 +136,15 @@ export const LedgerScreen: React.FC = () => {
     e.preventDefault();
     if (!manualDesc.trim()) return;
 
-    const now = new Date().toISOString();
-    const newTx: LedgerTransaction = {
-      id: `tx_man_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: now,
-      type: 'adjustment',
+    await addManualAdjustment({
       points: manualPoints,
       description: manualDesc.trim(),
-      status: 'active',
-      notes: manualNotes.trim() ? manualNotes.trim() : 'Manual ledger adjustment',
-      createdAt: now,
-      updatedAt: now,
-    };
+      notes: manualNotes.trim() ? manualNotes.trim() : undefined,
+    });
 
-    await putIntoStore(STORES.TRANSACTIONS, newTx);
-    window.location.reload();
     setIsManualModalOpen(false);
     setManualDesc('');
     setManualNotes('');
-    showToast(`Inscribed manual adjustment (${manualPoints >= 0 ? `+${manualPoints}` : manualPoints} pts)`);
   };
 
   return (
@@ -176,7 +168,7 @@ export const LedgerScreen: React.FC = () => {
             <div className="text-3xl sm:text-4xl font-extrabold text-[#F2EBDD] font-mono tabular-nums">
               {totalPointsBalance > 0 ? `+${totalPointsBalance.toLocaleString()}` : totalPointsBalance.toLocaleString()}{' '}
               <span className="text-xs font-serif text-[#C6A45C] font-semibold tracking-wider uppercase ml-1">
-                Net Willpower
+                Net Karma
               </span>
             </div>
             <p className="text-[11px] text-[#8e8578] mt-0.5">
@@ -364,7 +356,7 @@ export const LedgerScreen: React.FC = () => {
                           : 'text-[#C94750]'
                       }`}
                     >
-                      {tx.points >= 0 ? `+${tx.points}` : tx.points} pts
+                      {tx.points >= 0 ? `+${tx.points}` : tx.points} Karma
                     </span>
                     <span className="text-[10px] text-[#827d75] capitalize font-serif tracking-wide">
                       {tx.type}
@@ -389,13 +381,13 @@ export const LedgerScreen: React.FC = () => {
                           onClick={async () => {
                             const res = await recalculateTransaction(tx.id);
                             if (res.success) {
-                              showToast('Transaction points recalculated against current rules');
+                              showToast('Transaction Karma recalculated against current rules');
                             } else {
                               showToast(res.error || 'Failed to recalculate', { type: 'error' });
                             }
                           }}
                           className="px-2.5 py-1 text-[11px] font-medium text-[#C6A45C] hover:text-[#F2EBDD] bg-[#221c16] hover:bg-[#2c241c] border border-[#C6A45C]/30 rounded-lg flex items-center gap-1 transition"
-                          title="Recalculate points based on current activity/consumption rules"
+                          title="Recalculate Karma based on current activity/consumption rules"
                         >
                           <RefreshCw className="w-3 h-3 text-[#C6A45C]" />
                           <span>Recalculate</span>
@@ -462,7 +454,7 @@ export const LedgerScreen: React.FC = () => {
 
               <div>
                 <label className="text-xs font-bold text-[#F2EBDD] font-serif uppercase tracking-wider block mb-1">
-                  Points Amount
+                  Karma Amount
                 </label>
                 <input
                   type="number"
@@ -524,9 +516,9 @@ export const LedgerScreen: React.FC = () => {
             <p className="text-xs text-[#b8a9b0] leading-relaxed">
               Reversing will mark this entry as &apos;reversed&apos; and immediately adjust its{' '}
               <strong className="text-[#C6A45C] font-mono">
-                {reversingTx.points} points
+                {reversingTx.points} Karma
               </strong>{' '}
-              from your willpower balance while preserving historical transparency.
+              from your Karma balance while preserving historical transparency.
             </p>
 
             <div>
@@ -573,7 +565,7 @@ export const LedgerScreen: React.FC = () => {
           <div className="w-full max-w-sm bg-[#15141a] border border-[#C6A45C]/35 rounded-2xl p-5 shadow-2xl text-[#E8E4DF] space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-[#26212b]">
               <h3 id="manual-adj-title" className="text-sm font-bold text-[#F2EBDD] font-serif uppercase tracking-wider">
-                Manual Points Inscription
+                Manual Karma Inscription
               </h3>
               <button
                 onClick={() => setIsManualModalOpen(false)}
@@ -600,11 +592,11 @@ export const LedgerScreen: React.FC = () => {
 
               <div>
                 <label className="text-xs font-bold text-[#F2EBDD] font-serif uppercase tracking-wider block mb-1">
-                  Points (Positive or Negative)
+                  Karma (Positive or Negative)
                 </label>
                 <input
                   type="number"
-                  step="1"
+                  step="any"
                   required
                   value={manualPoints}
                   onChange={(e) => setManualPoints(parseFloat(e.target.value) || 0)}

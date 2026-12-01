@@ -24,6 +24,7 @@ import {
   calculateActivityPoints,
   calculateConsumptionPoints,
   calculateAlcoholMetrics,
+  calculateStandardDrinks,
   calculateLedgerBalance,
   calculatePointsEarnedOnDay,
   calculatePointsSpentOnDay,
@@ -33,6 +34,8 @@ import {
   validateActivityInput,
   validateConsumptionInput,
   validateAlcoholDetails,
+  sortByTimestampDesc,
+  roundTo2,
 } from '../engine/pointsEngine';
 import {
   getAllFromStore,
@@ -145,6 +148,13 @@ interface LedgerContextType {
 
   recalculateTransaction: (txId: string) => Promise<{ success: boolean; error?: string }>;
 
+  addManualAdjustment: (params: {
+    points: number;
+    description: string;
+    notes?: string;
+    timestamp?: string;
+  }) => Promise<void>;
+
   // Settings & System
   updateSettings: (newSettings: PointsEngineSettings) => Promise<void>;
   updatePreferences: (newPrefs: Partial<UserPreferences>) => Promise<void>;
@@ -152,6 +162,7 @@ interface LedgerContextType {
   loadSampleDataset: () => Promise<void>;
   clearAllData: () => Promise<void>;
   exportBackupJSON: () => string;
+  exportFullBackupJSON: () => Promise<string>;
   importBackupJSON: (
     rawJson: string,
     mode: 'merge' | 'replace'
@@ -224,13 +235,16 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ]);
 
         // Migrate Settings if consumptionTypes or custom activity calculation fields are missing
+        let settingsChanged = false;
         let migratedSettings = { ...DEFAULT_SETTINGS, ...loadedSettings };
         if (!migratedSettings.consumptionTypes || migratedSettings.consumptionTypes.length === 0) {
           migratedSettings.consumptionTypes = DEFAULT_CONSUMPTION_TYPES;
+          settingsChanged = true;
         }
         // Ensure all activity types have calculationMethod
         migratedSettings.activityTypes = migratedSettings.activityTypes.map((act) => {
           if (!act.calculationMethod) {
+            settingsChanged = true;
             return {
               ...act,
               calculationMethod: 'duration',
@@ -246,6 +260,21 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return act;
         });
 
+        // Migrate consumptionTypes so Papa entries allow fractional quantities (< 1)
+        // and default built-in alcohol type carries standardDrinksPerUnit: 1 (preserving custom configs).
+        migratedSettings.consumptionTypes = migratedSettings.consumptionTypes.map((cns) => {
+          let updated = cns;
+          if (!cns.allowDecimals) {
+            updated = { ...updated, allowDecimals: true };
+            settingsChanged = true;
+          }
+          if (updated.minQuantity === 1 || updated.minQuantity === 0.5) {
+            updated = { ...updated, minQuantity: undefined };
+            settingsChanged = true;
+          }
+          return updated;
+        });
+
         // Migrate existing activities if missing calculationMethod
         const migratedActs: ActivityRecord[] = loadedActs.map((act) => {
           if (!act.calculationMethod) {
@@ -258,7 +287,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return act;
         });
 
-        // Migrate existing consumptions to include typeId and pointsCharged if old schema
+        // Migrate existing consumptions to include typeId and pointsCharged if old schema.
+        // Do NOT invent standardUnits for historical alcohol records that did not record them.
         const migratedCons: ConsumptionRecord[] = loadedCons.map((con) => {
           const typeId = con.typeId || (con.category === 'cigarette' ? 'cigarette' : 'alcohol');
           const typeName =
@@ -283,8 +313,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           };
         });
 
-        // Ensure default settings are persisted if empty
-        if (!loadedSettings || !loadedSettings.activityTypes || loadedSettings.activityTypes.length === 0) {
+        // Ensure default or migrated settings are persisted
+        if (!loadedSettings || !loadedSettings.activityTypes || loadedSettings.activityTypes.length === 0 || settingsChanged) {
           await saveSetting('engine_settings', migratedSettings);
         }
 
@@ -314,10 +344,10 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         // A fresh installation starts with an empty personal ledger (zero activities, consumptions, or transactions).
-        // No sample data is ever automatically inserted into user records.
-        setActivities(migratedActs);
-        setConsumptions(migratedCons);
-        setTransactions(loadedTxs);
+        // Sort all entries newest-first in descending chronological order by recorded timestamp.
+        setActivities(sortByTimestampDesc(migratedActs));
+        setConsumptions(sortByTimestampDesc(migratedCons));
+        setTransactions(sortByTimestampDesc(loadedTxs));
         setSettings(migratedSettings);
         setPreferences(finalPrefs);
       } catch (err) {
@@ -343,16 +373,20 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => {
     const unsubscribe = watchBridgeService.onEntrySaved((entry, tx, isActivity) => {
       if (isActivity) {
-        setActivities((prev) => [entry as ActivityRecord, ...prev.filter((a) => a.id !== entry.id)]);
+        setActivities((prev) =>
+          sortByTimestampDesc([entry as ActivityRecord, ...prev.filter((a) => a.id !== entry.id)])
+        );
       } else {
-        setConsumptions((prev) => [entry as ConsumptionRecord, ...prev.filter((c) => c.id !== entry.id)]);
+        setConsumptions((prev) =>
+          sortByTimestampDesc([entry as ConsumptionRecord, ...prev.filter((c) => c.id !== entry.id)])
+        );
       }
-      setTransactions((prev) => [tx, ...prev.filter((t) => t.id !== tx.id)]);
+      setTransactions((prev) => sortByTimestampDesc([tx, ...prev.filter((t) => t.id !== tx.id)]));
 
       showToast(
         isActivity
-          ? `+${tx.points} Punya recorded from Watch!`
-          : `-${Math.abs(tx.points)} Papa recorded from Watch!`
+          ? `+${tx.points} Karma (Punya) recorded from Watch!`
+          : `-${Math.abs(tx.points)} Karma (Papa) recorded from Watch!`
       );
     });
     return unsubscribe;
@@ -374,6 +408,13 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return d.getFullYear() === tYear && d.getMonth() === tMonth && d.getDate() === tDate;
     };
 
+    const smokingTypeIds = new Set(
+      settings.consumptionTypes.filter((t) => t.category === 'smoking').map((t) => t.id)
+    );
+    const alcoholTypeIds = new Set(
+      settings.consumptionTypes.filter((t) => t.category === 'alcohol').map((t) => t.id)
+    );
+
     let duration = 0;
     for (const a of activities) {
       if (isToday(a.timestamp) && a.durationMinutes) {
@@ -388,10 +429,10 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     for (const c of consumptions) {
       if (isToday(c.timestamp)) {
-        if (c.typeId === 'cigarette' || c.category === 'cigarette') {
+        if (c.typeId === 'cigarette' || c.category === 'cigarette' || c.category === 'smoking' || smokingTypeIds.has(c.typeId)) {
           cigs += c.quantity;
-        } else if (c.typeId === 'alcohol' || c.category === 'alcohol') {
-          alcVol += (c.volumeMl || 330) * c.quantity;
+        } else if (c.typeId === 'alcohol' || c.category === 'alcohol' || alcoholTypeIds.has(c.typeId)) {
+          alcVol += c.volumeMl ? c.volumeMl * c.quantity : 0;
           alcUnits += c.standardUnits || 0;
           alcPureGrams += c.pureAlcoholGrams || 0;
         }
@@ -400,12 +441,12 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     return {
       todayActivityDuration: duration,
-      todayCigarettesCount: cigs,
+      todayCigarettesCount: roundTo2(cigs),
       todayAlcoholVolume: Math.round(alcVol),
-      todayAlcoholUnits: Math.round(alcUnits * 10) / 10,
-      todayAlcoholPureGrams: Math.round(alcPureGrams * 10) / 10,
+      todayAlcoholUnits: roundTo2(alcUnits),
+      todayAlcoholPureGrams: roundTo2(alcPureGrams),
     };
-  }, [activities, consumptions]);
+  }, [activities, consumptions, settings.consumptionTypes]);
 
   // CONFIG MANAGEMENT: Activity Types
   const addActivityType = async (config: Omit<ActivityTypeConfig, 'id'>): Promise<string> => {
@@ -522,10 +563,10 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return { success: true, isDuplicate: true, receipt: atomicResult.receipt };
       }
 
-      setActivities((prev) => [activity, ...prev]);
-      setTransactions((prev) => [transaction, ...prev]);
+      setActivities((prev) => sortByTimestampDesc([activity, ...prev]));
+      setTransactions((prev) => sortByTimestampDesc([transaction, ...prev]));
 
-      showToast(`+${activity.pointsEarned} points awarded for ${activity.typeName}!`, {
+      showToast(`+${activity.pointsEarned} Karma awarded for ${activity.typeName}!`, {
         undoAction: () => {
           deleteActivity(activity.id, true);
         },
@@ -614,14 +655,14 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setActivities((prev) => {
       const copy = [...prev];
       copy[actIndex] = updatedAct;
-      return copy;
+      return sortByTimestampDesc(copy);
     });
 
     if (updatedTx) {
       setTransactions((prev) => {
         const copy = [...prev];
         copy[txIndex] = updatedTx!;
-        return copy;
+        return sortByTimestampDesc(copy);
       });
     }
 
@@ -637,11 +678,11 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const previousTxs = [...transactions];
 
     await deleteFromStore(STORES.ACTIVITIES, id);
-    setActivities((prev) => prev.filter((a) => a.id !== id));
+    setActivities((prev) => sortByTimestampDesc(prev.filter((a) => a.id !== id)));
 
     if (reverseTransactionToo && act.transactionId) {
       await deleteFromStore(STORES.TRANSACTIONS, act.transactionId);
-      setTransactions((prev) => prev.filter((t) => t.id !== act.transactionId));
+      setTransactions((prev) => sortByTimestampDesc(prev.filter((t) => t.id !== act.transactionId)));
     }
 
     showToast(`Deleted ${act.typeName}`, {
@@ -650,8 +691,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           bulkPutIntoStore(STORES.ACTIVITIES, previousActs),
           bulkPutIntoStore(STORES.TRANSACTIONS, previousTxs),
         ]);
-        setActivities(previousActs);
-        setTransactions(previousTxs);
+        setActivities(sortByTimestampDesc(previousActs));
+        setTransactions(sortByTimestampDesc(previousTxs));
       },
     });
   };
@@ -686,10 +727,17 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     try {
       let pureAlcoholGrams: number | undefined;
       let standardUnits: number | undefined;
+
+      if (config.category === 'alcohol' && config.standardDrinksPerUnit !== undefined && config.standardDrinksPerUnit > 0) {
+        standardUnits = calculateStandardDrinks(params.quantity, config.standardDrinksPerUnit);
+      }
+
       if (config.hasAlcoholDetails && params.volumeMl && params.abv) {
         const alcMetrics = calculateAlcoholMetrics(params.quantity, params.volumeMl, params.abv);
         pureAlcoholGrams = alcMetrics.pureAlcoholGrams;
-        standardUnits = alcMetrics.standardUnits;
+        if (standardUnits === undefined) {
+          standardUnits = alcMetrics.standardUnits;
+        }
       }
 
       const { consumption, transaction } = createConsumptionWithTransaction({
@@ -722,20 +770,21 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         return { success: true, isDuplicate: true, receipt: atomicResult.receipt };
       }
 
-      setConsumptions((prev) => [consumption, ...prev]);
-      setTransactions((prev) => [transaction, ...prev]);
+      setConsumptions((prev) => sortByTimestampDesc([consumption, ...prev]));
+      setTransactions((prev) => sortByTimestampDesc([transaction, ...prev]));
 
       // Check balance condition (honesty warning if zero or negative)
       const newBalance = atomicResult.receipt.resultingBalance;
       let warning: string | undefined;
       if (newBalance <= 0) {
-        warning = `Note: Point balance is now ${newBalance} pts. Record saved honestly.`;
+        warning = `Note: Karma balance is now ${newBalance} Karma. Record saved honestly.`;
       }
 
+      const unitLabel = `${consumption.unitName}${consumption.quantity !== 1 ? 's' : ''}`;
       showToast(
         warning
-          ? `Logged ${consumption.quantity} ${consumption.unitName} (-${consumption.pointsCharged} pts). ${warning}`
-          : `Logged ${consumption.quantity} ${consumption.unitName} (-${consumption.pointsCharged} pts)`,
+          ? `Logged ${consumption.quantity} ${unitLabel} (-${consumption.pointsCharged} Karma). ${warning}`
+          : `Logged ${consumption.quantity} ${unitLabel} (-${consumption.pointsCharged} Karma)`,
         {
           type: warning ? 'warning' : 'success',
           undoAction: () => {
@@ -777,13 +826,20 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     const now = new Date().toISOString();
+    let standardUnits = existing.standardUnits;
+    if (config.category === 'alcohol' && config.standardDrinksPerUnit !== undefined && config.standardDrinksPerUnit > 0) {
+      standardUnits = calculateStandardDrinks(newQuantity, config.standardDrinksPerUnit);
+    }
+
     const merged: ConsumptionRecord = {
       ...existing,
       ...updated,
       typeId: config.id,
       typeName: config.name,
+      category: config.category,
       unitName: config.unitName,
       quantity: newQuantity,
+      standardUnits,
       pointsCharged: newCost,
       updatedAt: now,
     };
@@ -796,7 +852,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ...transactions[txIndex],
         timestamp: newTimestamp,
         points: -newCost,
-        description: `${config.name} (${newQuantity} ${config.unitName}${newQuantity > 1 ? 's' : ''})`,
+        description: `${config.name} (${newQuantity} ${config.unitName}${newQuantity !== 1 ? 's' : ''})`,
         notes: newBreakdown || transactions[txIndex].notes,
         updatedAt: now,
       };
@@ -810,14 +866,14 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setConsumptions((prev) => {
       const c = [...prev];
       c[idx] = merged;
-      return c;
+      return sortByTimestampDesc(c);
     });
 
     if (updatedTx) {
       setTransactions((prev) => {
         const copy = [...prev];
         copy[txIndex] = updatedTx!;
-        return copy;
+        return sortByTimestampDesc(copy);
       });
     }
 
@@ -833,11 +889,11 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const previousTxs = [...transactions];
 
     await deleteFromStore(STORES.CONSUMPTIONS, id);
-    setConsumptions((prev) => prev.filter((c) => c.id !== id));
+    setConsumptions((prev) => sortByTimestampDesc(prev.filter((c) => c.id !== id)));
 
     if (target.transactionId) {
       await deleteFromStore(STORES.TRANSACTIONS, target.transactionId);
-      setTransactions((prev) => prev.filter((t) => t.id !== target.transactionId));
+      setTransactions((prev) => sortByTimestampDesc(prev.filter((t) => t.id !== target.transactionId)));
     }
 
     showToast(`Removed ${target.typeName} log`, {
@@ -846,8 +902,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           bulkPutIntoStore(STORES.CONSUMPTIONS, previousCons),
           bulkPutIntoStore(STORES.TRANSACTIONS, previousTxs),
         ]);
-        setConsumptions(previousCons);
-        setTransactions(previousTxs);
+        setConsumptions(sortByTimestampDesc(previousCons));
+        setTransactions(sortByTimestampDesc(previousTxs));
       },
     });
   };
@@ -874,7 +930,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setTransactions((prev) => {
       const copy = [...prev];
       copy[idx] = updatedTx;
-      return copy;
+      return sortByTimestampDesc(copy);
     });
 
     showToast('Transaction edited successfully');
@@ -890,7 +946,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       );
 
       await putIntoStore(STORES.TRANSACTIONS, reversedTx);
-      setTransactions(updatedTransactions);
+      setTransactions(sortByTimestampDesc(updatedTransactions));
 
       showToast(`Reversed: ${reversedTx.description}`, {
         undoAction: async () => {
@@ -901,7 +957,9 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             reversalReason: undefined,
           };
           await putIntoStore(STORES.TRANSACTIONS, restoredTx);
-          setTransactions((prev) => prev.map((t) => (t.id === id ? restoredTx : t)));
+          setTransactions((prev) =>
+            sortByTimestampDesc(prev.map((t) => (t.id === id ? restoredTx : t)))
+          );
         },
       });
 
@@ -917,14 +975,39 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const previousTxs = [...transactions];
     await deleteFromStore(STORES.TRANSACTIONS, id);
-    setTransactions((prev) => prev.filter((t) => t.id !== id));
+    setTransactions((prev) => sortByTimestampDesc(prev.filter((t) => t.id !== id)));
 
     showToast(`Deleted transaction #${target.id.slice(0, 8)}`, {
       undoAction: async () => {
         await bulkPutIntoStore(STORES.TRANSACTIONS, previousTxs);
-        setTransactions(previousTxs);
+        setTransactions(sortByTimestampDesc(previousTxs));
       },
     });
+  };
+
+  const addManualAdjustment = async (params: {
+    points: number;
+    description: string;
+    notes?: string;
+    timestamp?: string;
+  }) => {
+    const now = new Date().toISOString();
+    const ts = params.timestamp || now;
+    const newTx: LedgerTransaction = {
+      id: `tx_man_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: ts,
+      type: 'adjustment',
+      points: roundTo2(params.points),
+      description: params.description.trim(),
+      status: 'active',
+      notes: params.notes?.trim() ? params.notes.trim() : 'Manual ledger adjustment',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await putIntoStore(STORES.TRANSACTIONS, newTx);
+    setTransactions((prev) => sortByTimestampDesc([newTx, ...prev]));
+    showToast(`Inscribed manual adjustment (${newTx.points >= 0 ? `+${newTx.points}` : newTx.points} Karma)`);
   };
 
   // Recalculates an old transaction only upon explicit request
@@ -991,9 +1074,9 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       bulkPutIntoStore(STORES.CONSUMPTIONS, sample.consumptions),
       bulkPutIntoStore(STORES.TRANSACTIONS, sample.transactions),
     ]);
-    setActivities(sample.activities);
-    setConsumptions(sample.consumptions);
-    setTransactions(sample.transactions);
+    setActivities(sortByTimestampDesc(sample.activities));
+    setConsumptions(sortByTimestampDesc(sample.consumptions));
+    setTransactions(sortByTimestampDesc(sample.transactions));
     showToast('Sample dataset loaded');
   };
 
@@ -1016,6 +1099,22 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       transactions,
       settings,
       preferences,
+    };
+    return JSON.stringify(payload, null, 2);
+  };
+
+  const exportFullBackupJSON = async (): Promise<string> => {
+    const idempotencyReceipts = await getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS);
+    const payload: AppBackupData = {
+      schemaVersion: 2,
+      exportedAt: new Date().toISOString(),
+      appName: 'Nasha Ledger',
+      activities,
+      consumptions,
+      transactions,
+      settings,
+      preferences,
+      idempotencyReceipts,
     };
     return JSON.stringify(payload, null, 2);
   };
@@ -1053,46 +1152,102 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         transactionId: c.transactionId || `tx_imp_${c.id}`,
       }));
 
+      const importedReceipts = Array.isArray(parsed.idempotencyReceipts)
+        ? parsed.idempotencyReceipts
+        : [];
+
       if (mode === 'replace') {
+        const restoredSettings: PointsEngineSettings | undefined = parsed.settings
+          ? {
+              ...DEFAULT_SETTINGS,
+              ...parsed.settings,
+              intensityMultipliers: {
+                ...DEFAULT_SETTINGS.intensityMultipliers,
+                ...(parsed.settings.intensityMultipliers || {}),
+              },
+              bonusRules: {
+                ...DEFAULT_SETTINGS.bonusRules,
+                ...(parsed.settings.bonusRules || {}),
+              },
+              activityTypes: Array.isArray(parsed.settings.activityTypes)
+                ? parsed.settings.activityTypes
+                : DEFAULT_SETTINGS.activityTypes,
+              consumptionTypes: Array.isArray(parsed.settings.consumptionTypes)
+                ? parsed.settings.consumptionTypes
+                : DEFAULT_SETTINGS.consumptionTypes,
+            }
+          : undefined;
+
+        const restoredPrefs: UserPreferences | undefined = parsed.preferences
+          ? { ...DEFAULT_PREFERENCES, ...parsed.preferences }
+          : undefined;
+
         await clearAllStores();
         await Promise.all([
           bulkPutIntoStore(STORES.ACTIVITIES, importedActs),
           bulkPutIntoStore(STORES.CONSUMPTIONS, importedCons),
           bulkPutIntoStore(STORES.TRANSACTIONS, parsed.transactions),
+          ...(importedReceipts.length > 0
+            ? [bulkPutIntoStore(STORES.IDEMPOTENCY_RECEIPTS, importedReceipts)]
+            : []),
         ]);
-        if (parsed.settings) await saveSetting('engine_settings', parsed.settings);
-        if (parsed.preferences) await saveSetting('user_preferences', parsed.preferences);
+        if (restoredSettings) await saveSetting('engine_settings', restoredSettings);
+        if (restoredPrefs) await saveSetting('user_preferences', restoredPrefs);
 
-        setActivities(importedActs);
-        setConsumptions(importedCons);
-        setTransactions(parsed.transactions);
-        if (parsed.settings) setSettings(parsed.settings);
-        if (parsed.preferences) setPreferences(parsed.preferences);
+        if (
+          restoredPrefs?.hasCompletedOnboarding ||
+          importedActs.length > 0 ||
+          importedCons.length > 0 ||
+          parsed.transactions.length > 0
+        ) {
+          try {
+            localStorage.setItem('sankalpa_welcome_completed', 'true');
+          } catch {
+            // ignore
+          }
+        }
+
+        setActivities(sortByTimestampDesc(importedActs));
+        setConsumptions(sortByTimestampDesc(importedCons));
+        setTransactions(sortByTimestampDesc(parsed.transactions));
+        if (restoredSettings) setSettings(restoredSettings);
+        if (restoredPrefs) setPreferences(restoredPrefs);
 
         return {
           success: true,
           message: `Cleanly restored ${importedActs.length} activities, ${importedCons.length} consumptions, and ${parsed.transactions.length} transactions.`,
         };
       } else {
-        // Merge mode: Add missing records without silently overwriting existing records
-        const existingActIds = new Set(activities.map((a) => a.id));
-        const newActivities = importedActs.filter((a) => !existingActIds.has(a.id));
-
-        const existingConIds = new Set(consumptions.map((c) => c.id));
-        const newConsumptions = importedCons.filter((c) => !existingConIds.has(c.id));
-
-        const existingTxIds = new Set(transactions.map((t) => t.id));
-        const newTransactions = parsed.transactions.filter((t) => !existingTxIds.has(t.id));
-
-        await Promise.all([
-          bulkPutIntoStore(STORES.ACTIVITIES, newActivities),
-          bulkPutIntoStore(STORES.CONSUMPTIONS, newConsumptions),
-          bulkPutIntoStore(STORES.TRANSACTIONS, newTransactions),
+        // Merge mode: Query current stores directly and add missing records without modifying existing records
+        const [existingActs, existingCons, existingTxs, existingReceipts] = await Promise.all([
+          getAllFromStore<ActivityRecord>(STORES.ACTIVITIES),
+          getAllFromStore<ConsumptionRecord>(STORES.CONSUMPTIONS),
+          getAllFromStore<LedgerTransaction>(STORES.TRANSACTIONS),
+          getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS),
         ]);
 
-        setActivities((prev) => [...newActivities, ...prev]);
-        setConsumptions((prev) => [...newConsumptions, ...prev]);
-        setTransactions((prev) => [...newTransactions, ...prev]);
+        const existingActIds = new Set(existingActs.map((a) => a.id));
+        const newActivities = importedActs.filter((a) => !existingActIds.has(a.id));
+
+        const existingConIds = new Set(existingCons.map((c) => c.id));
+        const newConsumptions = importedCons.filter((c) => !existingConIds.has(c.id));
+
+        const existingTxIds = new Set(existingTxs.map((t) => t.id));
+        const newTransactions = parsed.transactions.filter((t) => !existingTxIds.has(t.id));
+
+        const existingReceiptIds = new Set(existingReceipts.map((r) => r.clientRequestId));
+        const newReceipts = importedReceipts.filter((r) => !existingReceiptIds.has(r.clientRequestId));
+
+        await Promise.all([
+          ...(newActivities.length > 0 ? [bulkPutIntoStore(STORES.ACTIVITIES, newActivities)] : []),
+          ...(newConsumptions.length > 0 ? [bulkPutIntoStore(STORES.CONSUMPTIONS, newConsumptions)] : []),
+          ...(newTransactions.length > 0 ? [bulkPutIntoStore(STORES.TRANSACTIONS, newTransactions)] : []),
+          ...(newReceipts.length > 0 ? [bulkPutIntoStore(STORES.IDEMPOTENCY_RECEIPTS, newReceipts)] : []),
+        ]);
+
+        setActivities(sortByTimestampDesc([...existingActs, ...newActivities]));
+        setConsumptions(sortByTimestampDesc([...existingCons, ...newConsumptions]));
+        setTransactions(sortByTimestampDesc([...existingTxs, ...newTransactions]));
 
         return {
           success: true,
@@ -1138,11 +1293,13 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     reverseTransactionAction,
     deleteTransaction,
     recalculateTransaction,
+    addManualAdjustment,
     updateSettings,
     updatePreferences,
     loadSampleDataset,
     clearAllData,
     exportBackupJSON,
+    exportFullBackupJSON,
     importBackupJSON,
     showToast,
     hideToast,

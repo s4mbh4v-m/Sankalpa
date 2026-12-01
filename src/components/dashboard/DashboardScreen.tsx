@@ -19,6 +19,7 @@ import {
 import { NavTab } from '../common/BottomNav';
 import { SankalpaEmblem } from '../common/SankalpaEmblem';
 import { PunyaSymbol, PapaSymbol } from '../common/SacredSymbols';
+import { sortByTimestampDesc, roundTo2 } from '../../engine/pointsEngine';
 
 interface DashboardScreenProps {
   onNavigate: (tab: NavTab, mode?: 'activity' | 'consumption') => void;
@@ -33,7 +34,6 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     totalPointsBalance,
     pointsEarnedToday,
     pointsSpentToday,
-    todayActivityDuration,
     todayCigarettesCount,
     todayAlcoholUnits,
     settings,
@@ -41,10 +41,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     transactions,
   } = useLedger();
 
-  // Recent 4 transactions
-  const recentTransactions = transactions.slice(0, 4);
-  // Recent 4 consumptions
-  const recentConsumptions = consumptions.slice(0, 4);
+  // Recent 4 transactions (newest first)
+  const recentTransactions = sortByTimestampDesc(transactions).slice(0, 4);
+  // Recent 4 consumptions (newest first)
+  const recentConsumptions = sortByTimestampDesc(consumptions).slice(0, 4);
 
   // Top enabled consumption categories
   const enabledConsumptions = settings.consumptionTypes.filter((c) => c.enabled !== false);
@@ -113,11 +113,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                 {totalPointsBalance > 0 ? `+${totalPointsBalance.toLocaleString()}` : totalPointsBalance.toLocaleString()}
               </h1>
               <span className="text-xs uppercase font-serif tracking-widest text-[#C6A45C] font-semibold">
-                Willpower
+                Karma
               </span>
             </div>
             <p className="text-xs text-[#9a9184] mt-2 font-medium flex items-center gap-1.5">
-              <span>Earned Discipline minus Temptation Costs</span>
+              <span>Earned Karma minus Temptation Costs</span>
             </p>
           </div>
 
@@ -125,12 +125,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           <div className="flex items-center sm:flex-col sm:items-end gap-3 sm:gap-1.5 pt-2 sm:pt-0 border-t sm:border-t-0 border-[#2b2520]">
             <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#241e17] border border-[#C6A45C]/30 text-[#C6A45C] font-mono text-xs font-bold tabular-nums">
               <TrendingUp className="w-3.5 h-3.5 text-[#C6A45C]" />
-              <span>+{pointsEarnedToday} earned</span>
+              <span>+{pointsEarnedToday} Karma</span>
             </div>
             {pointsSpentToday > 0 ? (
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#27151a] border border-[#C94750]/30 text-[#E77A56] font-mono text-xs font-bold tabular-nums">
                 <TrendingDown className="w-3.5 h-3.5 text-[#C94750]" />
-                <span>-{pointsSpentToday} spent</span>
+                <span>-{pointsSpentToday} Karma</span>
               </div>
             ) : (
               <div className="text-[10px] text-[#7a7266] uppercase tracking-wider font-medium">
@@ -166,7 +166,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             <span className="font-serif tracking-wide">Punya</span>
           </div>
           <span className="text-[10px] text-[#A69B89] mt-0.5 tracking-tight font-medium">
-            Earn Points
+            Earn Karma
           </span>
         </button>
 
@@ -240,20 +240,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            <div>
-              <p className="text-2xl font-bold text-[#F2EBDD] font-mono tabular-nums">
-                {todayActivityDuration}
-                <span className="text-xs text-[#C6A45C] font-serif ml-1">min</span>
-              </p>
-              <p className="text-[11px] text-[#A69B89] mt-0.5 font-medium">Today&apos;s Motion</p>
-            </div>
+          <div className="pt-1">
             <div>
               <p className="text-2xl font-bold text-[#C6A45C] font-mono tabular-nums">
                 +{pointsEarnedToday}
-                <span className="text-xs text-[#82683A] font-serif ml-1">pts</span>
+                <span className="text-xs text-[#82683A] font-serif ml-1">Karma</span>
               </p>
-              <p className="text-[11px] text-[#A69B89] mt-0.5 font-medium">Punya Earned</p>
+              <p className="text-[11px] text-[#A69B89] mt-0.5 font-medium">Punya Karma Earned Today</p>
             </div>
           </div>
         </div>
@@ -291,9 +284,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             <div>
               <p className="text-2xl font-bold text-[#C94750] font-mono tabular-nums">
                 -{pointsSpentToday}
-                <span className="text-xs text-[#E77A56] font-serif ml-1">pts</span>
+                <span className="text-xs text-[#E77A56] font-serif ml-1">Karma</span>
               </p>
-              <p className="text-[11px] text-[#a48e94] mt-0.5 font-medium">Papa Incurred</p>
+              <p className="text-[11px] text-[#a48e94] mt-0.5 font-medium">Papa Karma Deducted</p>
             </div>
           </div>
         </div>
@@ -306,7 +299,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         <div className="flex items-center justify-between mb-3 pb-2 border-b border-[#C6A45C]/20">
           <h2 className="text-xs font-bold text-[#F2EBDD] font-serif uppercase tracking-wider flex items-center gap-2">
             <Layers className="w-3.5 h-3.5 text-[#C6A45C]" />
-            <span>Recent Willpower Transactions</span>
+            <span>Recent Karma Transactions</span>
           </h2>
           <button
             onClick={() => onNavigate('ledger')}
@@ -344,7 +337,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                       : 'text-[#C94750] bg-[#241318] border border-[#C94750]/30'
                   }`}
                 >
-                  {tx.points > 0 ? `+${tx.points}` : tx.points} pts
+                  {tx.points > 0 ? `+${tx.points}` : tx.points} Karma
                 </span>
               </div>
             ))}
@@ -385,7 +378,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   <PapaSymbol size={15} color="#C94750" />
                   <div className="flex flex-col">
                     <span className="font-medium text-xs text-[#E9E0DB]">
-                      {c.typeName} ({c.quantity} {c.unitName}{c.quantity > 1 ? 's' : ''})
+                      {c.typeName} ({roundTo2(c.quantity)} {c.unitName}{c.quantity !== 1 ? 's' : ''})
                     </span>
                     <span className="text-[10px] text-[#8e7f87] mt-0.5">
                       {formatDate(c.timestamp)} · {formatTime(c.timestamp)}
@@ -394,7 +387,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   </div>
                 </div>
                 <span className="text-xs text-[#C94750] font-mono tabular-nums font-bold px-2 py-0.5 rounded bg-[#27141b] border border-[#C94750]/30">
-                  -{c.pointsCharged} pts
+                  -{c.pointsCharged} Karma
                 </span>
               </div>
             ))}

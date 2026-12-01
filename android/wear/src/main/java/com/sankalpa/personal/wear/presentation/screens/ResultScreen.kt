@@ -60,14 +60,14 @@ fun ResultScreen(
                 Spacer(modifier = Modifier.height(2.dp))
 
                 Text(
-                    text = "$sign${result.pointsAwarded.toInt()} PTS",
+                    text = "$sign${result.pointsAwarded.toInt()} KARMA",
                     color = ptsColor,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
 
                 Text(
-                    text = "Balance: ${result.resultingBalance.toInt()} pts",
+                    text = "Balance: ${result.resultingBalance.toInt()} Karma",
                     color = TextPrimary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium

@@ -83,6 +83,7 @@ export interface ConsumptionTypeConfig {
 
   // Optional contextual fields:
   hasAlcoholDetails?: boolean; // beverage volume (ml) & ABV (%)
+  standardDrinksPerUnit?: number; // standard drinks represented by 1 logged unit (mandatory for alcohol)
   hasBrandOrType?: boolean;
 
   // Personal Limits:
@@ -177,4 +178,5 @@ export interface AppBackupData {
   transactions: LedgerTransaction[];
   settings: PointsEngineSettings;
   preferences: UserPreferences;
+  idempotencyReceipts?: IdempotencyReceipt[];
 }

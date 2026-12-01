@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/engine.test.ts && tsx tests/idempotency.test.ts && tsx tests/bridge.test.ts && tsx tests/watchProtocol.test.ts",
+    "test": "tsx tests/engine.test.ts && tsx tests/idempotency.test.ts && tsx tests/bridge.test.ts && tsx tests/watchProtocol.test.ts && tsx tests/enhancements.test.ts",
     "cap:sync": "npm run build && npx cap sync android",
     "cap:icons": "tsx scripts/generate-android-icons.ts"
   },

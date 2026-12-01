@@ -414,7 +414,7 @@ export async function executeAtomicEntry(params: {
         }
 
         // 2. Fresh entry: calculate authoritative balance immediately after this transaction
-        const resultingBalance = Math.round((currentBalance + transaction.points) * 10) / 10;
+        const resultingBalance = Math.round((currentBalance + transaction.points + Number.EPSILON) * 100) / 100;
         newReceipt = {
           clientRequestId,
           status: 'completed',
@@ -483,7 +483,7 @@ function executeAtomicEntryLocalStorage(params: {
     return { receipt: existing, isDuplicate: true };
   }
 
-  const resultingBalance = Math.round((currentBalance + transaction.points) * 10) / 10;
+  const resultingBalance = Math.round((currentBalance + transaction.points + Number.EPSILON) * 100) / 100;
   const newReceipt: IdempotencyReceipt = {
     clientRequestId,
     status: 'completed',

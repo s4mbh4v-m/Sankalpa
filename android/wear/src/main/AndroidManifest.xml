@@ -18,7 +18,7 @@
             android:value="false" />
 
         <activity
-            android:name=".presentation.MainActivity"
+            android:name="com.sankalpa.personal.wear.presentation.MainActivity"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
@@ -27,6 +27,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name="com.sankalpa.personal.wear.data.SankalpaWatchWearableListenerService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/sankalpa/" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

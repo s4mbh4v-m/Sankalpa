@@ -12,6 +12,7 @@ import java.util.UUID
 
 enum class WearScreen {
     CONNECTION,
+    DIAGNOSTICS,
     MODE_SELECT,
     TYPE_SELECT,
     PARAMETER_INPUT,
@@ -45,6 +46,7 @@ fun WearApp(client: WearDataLayerClient) {
 
     var currentScreen by remember { mutableStateOf(WearScreen.CONNECTION) }
     var connectionState by remember { mutableStateOf(ConnectionState.CHECKING) }
+    var diagnostics by remember { mutableStateOf(client.currentDiagnostics) }
     var watchConfig by remember { mutableStateOf<WatchConfig?>(null) }
     var selectedMode by remember { mutableStateOf<EntryMode?>(null) }
     var selectedType by remember { mutableStateOf<WatchTypeItem?>(null) }
@@ -56,8 +58,11 @@ fun WearApp(client: WearDataLayerClient) {
     fun refreshConnectionAndConfig() {
         connectionState = ConnectionState.CHECKING
         coroutineScope.launch {
+            val diag = client.runDiagnostics()
+            diagnostics = diag
             val status = client.checkConnectionStatus()
             connectionState = status
+            diagnostics = client.currentDiagnostics
             if (status == ConnectionState.READY) {
                 val cfg = client.fetchConfigs()
                 if (cfg != null) {
@@ -75,6 +80,7 @@ fun WearApp(client: WearDataLayerClient) {
         WearScreen.CONNECTION -> {
             ConnectionScreen(
                 state = connectionState,
+                diagnostics = diagnostics,
                 onRefresh = { refreshConnectionAndConfig() },
                 onProceed = {
                     if (watchConfig == null) {
@@ -88,6 +94,28 @@ fun WearApp(client: WearDataLayerClient) {
                     } else {
                         currentScreen = WearScreen.MODE_SELECT
                     }
+                },
+                onOpenDiagnostics = {
+                    coroutineScope.launch {
+                        diagnostics = client.runDiagnostics()
+                        currentScreen = WearScreen.DIAGNOSTICS
+                    }
+                }
+            )
+        }
+
+        WearScreen.DIAGNOSTICS -> {
+            DiagnosticScreen(
+                diagnostics = diagnostics,
+                onRefresh = {
+                    coroutineScope.launch {
+                        diagnostics = client.runDiagnostics()
+                        val status = client.checkConnectionStatus()
+                        connectionState = status
+                    }
+                },
+                onBack = {
+                    currentScreen = WearScreen.CONNECTION
                 }
             )
         }

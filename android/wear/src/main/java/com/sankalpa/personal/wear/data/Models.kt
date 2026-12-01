@@ -120,3 +120,28 @@ data class SubmissionResult(
     val errorCode: String? = null,
     val errorMessage: String? = null
 )
+
+data class NodeInfo(
+    val id: String,
+    val displayName: String,
+    val isNearby: Boolean
+)
+
+data class WatchDiagnostics(
+    val playServicesAvailable: Boolean = true,
+    val playServicesStatus: String = "SUCCESS",
+    val playServicesStatusCode: Int = 0,
+    val connectedNodes: List<NodeInfo> = emptyList(),
+    val capabilityFound: Boolean = false,
+    val capabilityNodeIds: List<String> = emptyList(),
+    val targetNodeId: String? = null,
+    val targetNodeName: String? = null,
+    val discoveryMethod: String = "NONE", // "CAPABILITY", "CONNECTED_NODES", "NONE"
+    val lastPingSent: Boolean = false,
+    val lastPingSuccess: Boolean = false,
+    val lastPingLatencyMs: Long = -1,
+    val lastErrorMessage: String? = null,
+    val lastErrorDetail: String? = null,
+    val timestamp: Long = System.currentTimeMillis(),
+    val currentAppId: String = "com.sankalpa.personal"
+)

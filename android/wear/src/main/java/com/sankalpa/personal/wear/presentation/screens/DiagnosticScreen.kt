@@ -1,32 +1,32 @@
 package com.sankalpa.personal.wear.presentation.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
-import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.*
 import com.sankalpa.personal.wear.data.ConnectionState
 import com.sankalpa.personal.wear.data.WatchDiagnostics
 import com.sankalpa.personal.wear.data.WatchSyncLog
+import com.sankalpa.personal.wear.presentation.components.SankalpaThemedBackground
+import com.sankalpa.personal.wear.presentation.components.WearVisualTheme
+import com.sankalpa.personal.wear.presentation.input.BindRotaryFocusEffect
 import com.sankalpa.personal.wear.presentation.theme.*
 import kotlinx.coroutines.launch
 
@@ -42,35 +42,45 @@ fun DiagnosticScreen(
     val listState = rememberScalingLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
+    var isPlaced by remember { mutableStateOf(false) }
+    var hasFocus by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        runCatching { focusRequester.requestFocus() }
-    }
+    BindRotaryFocusEffect(
+        focusRequester = focusRequester,
+        enabled = true,
+        isPlaced = isPlaced,
+        hasFocus = hasFocus
+    )
 
     Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BackgroundDark),
+        modifier = Modifier.fillMaxSize(),
         positionIndicator = {
             PositionIndicator(scalingLazyListState = listState)
         }
     ) {
-        ScalingLazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .onRotaryScrollEvent { event ->
-                    coroutineScope.launch {
-                        listState.scrollBy(event.verticalScrollPixels)
+        Box(modifier = Modifier.fillMaxSize()) {
+            SankalpaThemedBackground(theme = WearVisualTheme.NEUTRAL)
+
+            ScalingLazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned {
+                        if (!isPlaced) isPlaced = true
                     }
-                    true
-                }
-                .focusRequester(focusRequester)
-                .focusable()
-                .padding(horizontal = 10.dp),
-            state = listState,
-            contentPadding = PaddingValues(top = 20.dp, bottom = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+                    .onRotaryScrollEvent { event ->
+                        coroutineScope.launch {
+                            listState.scrollBy(event.verticalScrollPixels)
+                        }
+                        true
+                    }
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { hasFocus = it.hasFocus }
+                    .focusable()
+                    .padding(horizontal = 10.dp),
+                state = listState,
+                contentPadding = PaddingValues(top = 20.dp, bottom = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
             item {
                 Text(
                     text = "DIAGNOSTICS",
@@ -208,6 +218,7 @@ fun DiagnosticScreen(
         }
     }
 }
+}
 
 @Composable
 private fun DiagCard(
@@ -222,8 +233,8 @@ private fun DiagCard(
             .fillMaxWidth()
             .padding(vertical = 2.dp),
         backgroundPainter = CardDefaults.cardBackgroundPainter(
-            startBackgroundColor = SurfaceDark,
-            endBackgroundColor = SurfaceDark
+            startBackgroundColor = SurfaceDark.copy(alpha = 0.88f),
+            endBackgroundColor = SurfaceDark.copy(alpha = 0.88f)
         ),
         contentColor = TextPrimary
     ) {

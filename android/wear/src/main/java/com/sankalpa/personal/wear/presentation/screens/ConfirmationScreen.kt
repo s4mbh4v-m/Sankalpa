@@ -23,6 +23,10 @@ import com.sankalpa.personal.wear.data.ConnectionState
 import com.sankalpa.personal.wear.data.WatchConfig
 import com.sankalpa.personal.wear.data.WatchKarmaEstimator
 import com.sankalpa.personal.wear.data.WatchTypeItem
+import com.sankalpa.personal.wear.presentation.components.PapaTrishulaSymbol
+import com.sankalpa.personal.wear.presentation.components.PunyaDharmaSymbol
+import com.sankalpa.personal.wear.presentation.components.SankalpaThemedBackground
+import com.sankalpa.personal.wear.presentation.components.WearVisualTheme
 import com.sankalpa.personal.wear.presentation.input.QuantityValidator
 import com.sankalpa.personal.wear.presentation.theme.*
 
@@ -40,6 +44,9 @@ fun ConfirmationScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val themeColor = if (item.isPunya) GoldPrimary else CrimsonBright
+    val surfaceTint = if (item.isPunya) SurfacePunya else SurfacePapa
+    val borderTint = if (item.isPunya) BorderPunya else BorderPapa
+    val visualTheme = if (item.isPunya) WearVisualTheme.PUNYA else WearVisualTheme.PAPA
     val realmText = if (item.isPunya) "PUNYA" else "PAPA"
 
     val isFixed = item.isFixedMethod()
@@ -61,136 +68,146 @@ fun ConfirmationScreen(
     val sign = if (estKarma >= 0) "+" else ""
     val karmaLabel = "Est. $sign${QuantityValidator.formatQuantity(estKarma)} Karma"
 
-    Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BackgroundDark)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "CONFIRM ENTRY",
-                color = TextSecondary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 1.sp
-            )
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.92f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(SurfaceDark)
-                    .border(1.dp, themeColor, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = realmText,
-                        color = themeColor,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = item.name,
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = summaryText,
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = karmaLabel,
-                        color = themeColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
+    Scaffold(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            SankalpaThemedBackground(theme = visualTheme)
 
             Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.fillMaxWidth()
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                val syncNote = if (connectionState == ConnectionState.DISCONNECTED) {
-                    "Saves locally · syncs when phone connects"
-                } else {
-                    "Saves on watch & syncs to phone"
-                }
                 Text(
-                    text = syncNote,
-                    color = TextMuted,
-                    fontSize = 8.sp,
-                    maxLines = 1
+                    text = "CONFIRM ENTRY",
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 1.sp
                 )
 
-                Button(
-                    onClick = {
-                        if (!isSubmitting) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onSubmit()
-                        }
-                    },
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth(0.86f)
-                        .height(34.dp),
-                    enabled = !isSubmitting,
-                    shape = RoundedCornerShape(17.dp),
-                    colors = ButtonDefaults.primaryButtonColors(
-                        backgroundColor = themeColor,
-                        contentColor = BackgroundDark
-                    )
+                        .fillMaxWidth(0.92f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(surfaceTint)
+                        .border(1.dp, themeColor, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = if (isSubmitting) "SAVING..." else "RECORD ENTRY",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        color = BackgroundDark
-                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (item.isPunya) {
+                                PunyaDharmaSymbol(modifier = Modifier.size(11.dp), color = themeColor)
+                            } else {
+                                PapaTrishulaSymbol(modifier = Modifier.size(11.dp), color = themeColor)
+                            }
+                            Text(
+                                text = realmText,
+                                color = themeColor,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = item.name,
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = summaryText,
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = karmaLabel,
+                            color = themeColor,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
 
-                // Clear Back & Cancel affordances
-                Row(
-                    modifier = Modifier.fillMaxWidth(0.8f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Box(
+                    val syncNote = if (connectionState == ConnectionState.DISCONNECTED) {
+                        "Saves locally · syncs when phone connects"
+                    } else {
+                        "Saves on watch & syncs to phone"
+                    }
+                    Text(
+                        text = syncNote,
+                        color = TextMuted,
+                        fontSize = 8.sp,
+                        maxLines = 1
+                    )
+
+                    Button(
+                        onClick = {
+                            if (!isSubmitting) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onSubmit()
+                            }
+                        },
                         modifier = Modifier
-                            .weight(1f)
-                            .height(24.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(SurfaceDark)
-                            .border(0.8.dp, CardBorder, RoundedCornerShape(12.dp))
-                            .clickable(enabled = !isSubmitting) { onBack() },
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth(0.86f)
+                            .height(34.dp),
+                        enabled = !isSubmitting,
+                        shape = RoundedCornerShape(17.dp),
+                        colors = ButtonDefaults.primaryButtonColors(
+                            backgroundColor = themeColor,
+                            contentColor = BackgroundDark
+                        )
                     ) {
-                        Text(text = "Back", color = TextPrimary, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = if (isSubmitting) "SAVING..." else "RECORD ENTRY",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = BackgroundDark
+                        )
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(24.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(SurfaceDark)
-                            .border(0.8.dp, CardBorder, RoundedCornerShape(12.dp))
-                            .clickable(enabled = !isSubmitting) { onCancel() },
-                        contentAlignment = Alignment.Center
+                    // Clear Back & Cancel affordances
+                    Row(
+                        modifier = Modifier.fillMaxWidth(0.8f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(text = "Cancel", color = TextSecondary, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(24.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(surfaceTint)
+                                .border(0.8.dp, borderTint, RoundedCornerShape(12.dp))
+                                .clickable(enabled = !isSubmitting) { onBack() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = "Back", color = TextPrimary, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(24.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(surfaceTint)
+                                .border(0.8.dp, borderTint, RoundedCornerShape(12.dp))
+                                .clickable(enabled = !isSubmitting) { onCancel() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = "Cancel", color = TextSecondary, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                 }
             }

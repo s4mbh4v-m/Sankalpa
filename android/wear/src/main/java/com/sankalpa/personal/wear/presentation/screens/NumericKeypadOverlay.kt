@@ -37,6 +37,8 @@ fun NumericKeypadOverlay(
 ) {
     val haptic = LocalHapticFeedback.current
     val themeColor = if (item.isPunya) GoldPrimary else CrimsonBright
+    val surfaceTint = if (item.isPunya) SurfacePunya else SurfacePapa
+    val borderTint = if (item.isPunya) BorderPunya else BorderPapa
 
     // Replace-on-first-digit UX: initial value is shown immediately, tapping any digit starts fresh
     var inputText by remember(initialValue) { mutableStateOf(QuantityValidator.formatQuantity(initialValue)) }
@@ -100,7 +102,6 @@ fun NumericKeypadOverlay(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(BackgroundDark)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
@@ -173,8 +174,8 @@ fun NumericKeypadOverlay(
                                 .weight(1f)
                                 .height(26.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(SurfaceDark)
-                                .border(0.8.dp, CardBorder, RoundedCornerShape(8.dp))
+                                .background(surfaceTint)
+                                .border(0.8.dp, borderTint, RoundedCornerShape(8.dp))
                                 .clickable {
                                     when (key) {
                                         "DEL" -> backspace()
@@ -215,8 +216,8 @@ fun NumericKeypadOverlay(
                     .weight(1f)
                     .height(28.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(SurfaceDark)
-                    .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                    .background(surfaceTint)
+                    .border(1.dp, borderTint, RoundedCornerShape(14.dp))
                     .clickable { onCancel() },
                 contentAlignment = Alignment.Center
             ) {

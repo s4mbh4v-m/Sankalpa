@@ -133,9 +133,10 @@ class RotaryQuantityController(
         }
 
         val direction = if (verticalScrollPixels > 0f) 1 else -1
+        val isDirectionReversal = lastDirection != 0 && direction != lastDirection
 
         // Reset momentum & residual pixels cleanly when reversing direction
-        if (lastDirection != 0 && direction != lastDirection) {
+        if (isDirectionReversal) {
             accumulatedPixels = 0f
             fastStreak = 0
         }
@@ -164,6 +165,16 @@ class RotaryQuantityController(
 
         if (detents == 0) {
             return null
+        }
+
+        // On slow/deliberate turns (>= 140ms) or immediate direction reversals, a single
+        // hardware bezel click on Galaxy Watch can emit 64–128px; clamp to strictly 1 unit
+        // and discard excess residual pixels so slow turning is ALWAYS 1 unit per detent.
+        if (dtMs >= 140L || isDirectionReversal) {
+            accumulatedPixels = 0f
+            fastStreak = 0
+            val nextValue = QuantityValidator.clamp(currentValue + direction.toDouble(), item)
+            return if (nextValue != currentValue) nextValue else currentValue
         }
 
         val maxQty = QuantityValidator.effectiveMax(item)

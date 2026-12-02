@@ -23,6 +23,11 @@ import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.Text
 import com.sankalpa.personal.wear.data.ConnectionState
 import com.sankalpa.personal.wear.data.EntryMode
+import com.sankalpa.personal.wear.presentation.components.PapaTrishulaSymbol
+import com.sankalpa.personal.wear.presentation.components.PunyaDharmaSymbol
+import com.sankalpa.personal.wear.presentation.components.SankalpaEquilibriumMark
+import com.sankalpa.personal.wear.presentation.components.SankalpaThemedBackground
+import com.sankalpa.personal.wear.presentation.components.WearVisualTheme
 import com.sankalpa.personal.wear.presentation.input.QuantityValidator
 import com.sankalpa.personal.wear.presentation.theme.*
 
@@ -44,160 +49,178 @@ fun ModeSelectionScreen(
         else -> Triple("Offline Ready", GoldLight, Icons.Default.CloudOff)
     }
 
-    Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BackgroundDark)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Top Brand + Compact Sync Status Pill
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = "SANKALPA",
-                    color = GoldPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.5.sp
-                )
+    Scaffold(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            SankalpaThemedBackground(theme = WearVisualTheme.NEUTRAL)
 
-                Spacer(modifier = Modifier.height(3.dp))
-
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SurfaceDark)
-                        .border(0.8.dp, CardBorder, RoundedCornerShape(10.dp))
-                        .clickable { onOpenQueue() }
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = statusIcon,
-                        contentDescription = statusLabel,
-                        tint = statusColor,
-                        modifier = Modifier.size(10.dp)
-                    )
-                    Text(
-                        text = statusLabel,
-                        color = statusColor,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (lastKnownBalance != null) {
-                        Text(
-                            text = "· ${QuantityValidator.formatQuantity(lastKnownBalance)}",
-                            color = TextSecondary,
-                            fontSize = 9.sp,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            // Primary Action Cards
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(7.dp)
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.9f)
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(SurfaceDark)
-                        .border(1.5.dp, GoldPrimary, RoundedCornerShape(22.dp))
-                        .clickable { onSelectMode(EntryMode.PUNYA) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                // Top Brand Emblem + Compact Sync Status Pill
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        SankalpaEquilibriumMark(modifier = Modifier.size(14.dp))
                         Text(
-                            text = "+ PUNYA",
+                            text = "SANKALPA",
                             color = GoldPrimary,
-                            fontSize = 13.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp
+                            letterSpacing = 1.5.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(3.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SurfaceDark.copy(alpha = 0.85f))
+                            .border(0.8.dp, CardBorder, RoundedCornerShape(10.dp))
+                            .clickable { onOpenQueue() }
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = statusLabel,
+                            tint = statusColor,
+                            modifier = Modifier.size(10.dp)
                         )
                         Text(
-                            text = "Virtuous Action",
-                            color = GoldLight,
-                            fontSize = 8.sp
+                            text = statusLabel,
+                            color = statusColor,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (lastKnownBalance != null) {
+                            Text(
+                                text = "· ${QuantityValidator.formatQuantity(lastKnownBalance)}",
+                                color = TextSecondary,
+                                fontSize = 9.sp,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(0.9f)
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(SurfaceDark)
-                        .border(1.5.dp, CrimsonBright, RoundedCornerShape(22.dp))
-                        .clickable { onSelectMode(EntryMode.PAPA) },
-                    contentAlignment = Alignment.Center
+                // Primary Action Cards (Punya + Papa themed)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "- PAPA",
-                            color = CrimsonBright,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp
-                        )
-                        Text(
-                            text = "Shadow Ledger",
-                            color = TextSecondary,
-                            fontSize = 8.sp
-                        )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.90f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(SurfacePunya)
+                            .border(1.4.dp, GoldPrimary.copy(alpha = 0.85f), RoundedCornerShape(22.dp))
+                            .clickable { onSelectMode(EntryMode.PUNYA) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PunyaDharmaSymbol(modifier = Modifier.size(16.dp), color = GoldPrimary)
+                            Column(horizontalAlignment = Alignment.Start) {
+                                Text(
+                                    text = "+ PUNYA",
+                                    color = GoldPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp
+                                )
+                                Text(
+                                    text = "Virtuous Action",
+                                    color = GoldLight,
+                                    fontSize = 8.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.90f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(SurfacePapa)
+                            .border(1.4.dp, CrimsonBright.copy(alpha = 0.85f), RoundedCornerShape(22.dp))
+                            .clickable { onSelectMode(EntryMode.PAPA) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PapaTrishulaSymbol(modifier = Modifier.size(16.dp), color = CrimsonBright)
+                            Column(horizontalAlignment = Alignment.Start) {
+                                Text(
+                                    text = "- PAPA",
+                                    color = CrimsonBright,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.2.sp
+                                )
+                                Text(
+                                    text = "Shadow Ledger",
+                                    color = TextSecondary,
+                                    fontSize = 8.sp
+                                )
+                            }
+                        }
                     }
                 }
-            }
 
-            // Compact Footer Actions (Queue / Status)
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SurfaceDark)
-                        .border(0.8.dp, CardBorder, RoundedCornerShape(10.dp))
-                        .clickable { onOpenQueue() }
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                // Compact Footer Actions (Queue / Diagnostics)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (pendingCount > 0) "Queue ($pendingCount)" else "History",
-                        color = if (pendingCount > 0) WarningAmber else TextSecondary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SurfaceDark.copy(alpha = 0.85f))
+                            .border(0.8.dp, CardBorder, RoundedCornerShape(10.dp))
+                            .clickable { onOpenQueue() }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (pendingCount > 0) "Queue ($pendingCount)" else "History",
+                            color = if (pendingCount > 0) WarningAmber else TextSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(SurfaceDark)
-                        .border(0.8.dp, CardBorder, RoundedCornerShape(11.dp))
-                        .clickable { onOpenDiagnostics() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Info,
-                        contentDescription = "Diagnostics",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(12.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(SurfaceDark.copy(alpha = 0.85f))
+                            .border(0.8.dp, CardBorder, RoundedCornerShape(11.dp))
+                            .clickable { onOpenDiagnostics() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "Diagnostics",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
                 }
             }
         }

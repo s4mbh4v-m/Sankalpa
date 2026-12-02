@@ -1,9 +1,13 @@
 package com.sankalpa.personal.wear.presentation
 
 import android.os.Bundle
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.*
+import androidx.core.view.ViewConfigurationCompat
 import androidx.wear.compose.navigation.SwipeDismissableNavHost
 import androidx.wear.compose.navigation.composable
 import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
@@ -12,18 +16,50 @@ import com.sankalpa.personal.wear.presentation.screens.*
 import com.sankalpa.personal.wear.presentation.theme.SankalpaWearTheme
 import kotlinx.coroutines.launch
 
+class RotaryFallbackDispatcher {
+    var activeHandler: ((verticalScrollPixels: Float, eventTimeMs: Long) -> Boolean)? = null
+}
+
+val LocalRotaryFallbackDispatcher = staticCompositionLocalOf<RotaryFallbackDispatcher?> { null }
+
 class MainActivity : ComponentActivity() {
     private lateinit var syncManager: WatchSyncManager
+    private val rotaryFallbackDispatcher = RotaryFallbackDispatcher()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         syncManager = WatchSyncManager.getInstance(applicationContext)
 
         setContent {
-            SankalpaWearTheme {
-                WearApp(syncManager)
+            CompositionLocalProvider(LocalRotaryFallbackDispatcher provides rotaryFallbackDispatcher) {
+                SankalpaWearTheme {
+                    WearApp(syncManager)
+                }
             }
         }
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (super.dispatchGenericMotionEvent(ev)) {
+            return true
+        }
+        if (ev.action == MotionEvent.ACTION_SCROLL && ev.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
+            val handler = rotaryFallbackDispatcher.activeHandler
+            if (handler != null) {
+                val axisScroll = ev.getAxisValue(MotionEvent.AXIS_SCROLL)
+                if (axisScroll != 0f) {
+                    val scrollFactor = ViewConfigurationCompat.getScaledVerticalScrollFactor(
+                        ViewConfiguration.get(this),
+                        this
+                    )
+                    val verticalScrollPixels = -axisScroll * scrollFactor
+                    if (handler(verticalScrollPixels, ev.eventTime)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     override fun onResume() {

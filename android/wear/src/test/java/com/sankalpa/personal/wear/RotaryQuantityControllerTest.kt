@@ -3,6 +3,8 @@ package com.sankalpa.personal.wear
 import com.sankalpa.personal.wear.data.WatchConfig
 import com.sankalpa.personal.wear.data.WatchKarmaEstimator
 import com.sankalpa.personal.wear.data.WatchTypeItem
+import com.sankalpa.personal.wear.presentation.input.DirectionalEdgeGlowStateMachine
+import com.sankalpa.personal.wear.presentation.input.EdgeGlowDirection
 import com.sankalpa.personal.wear.presentation.input.QuantityValidator
 import com.sankalpa.personal.wear.presentation.input.RotaryQuantityController
 import org.junit.Assert.assertEquals
@@ -73,6 +75,24 @@ class RotaryQuantityControllerTest {
     }
 
     @Test
+    fun galaxyWatchLargeHardwareDetentOnSlowTurnMovesStrictlyOneUnit() {
+        val controller = RotaryQuantityController(detentThresholdPx = 36f)
+        var qty = 30.0
+        var time = 1000L
+
+        // Galaxy Watch physical/haptic detents commonly emit 128px per single click
+        for (i in 1..3) {
+            time += 200L
+            qty = controller.onRotaryScroll(128f, time, qty, largeRangeRepItem)!!
+        }
+        assertEquals(33.0, qty, 0.001)
+
+        time += 200L
+        qty = controller.onRotaryScroll(-128f, time, qty, largeRangeRepItem)!!
+        assertEquals(32.0, qty, 0.001)
+    }
+
+    @Test
     fun slowAnticlockwiseAlwaysDecrementsByOneUnitAndClampsAboveZero() {
         val controller = RotaryQuantityController(detentThresholdPx = 36f)
         var qty = 2.0
@@ -121,8 +141,8 @@ class RotaryQuantityControllerTest {
         }
         assertTrue(qty > 60.0)
 
-        // Immediate anticlockwise reversal must reset momentum to 1 unit
-        val reversed = controller.onRotaryScroll(-36f, time + 25L, qty, largeRangeRepItem)!!
+        // Immediate anticlockwise reversal (even with 128px hardware click) must reset momentum to -1 unit
+        val reversed = controller.onRotaryScroll(-128f, time + 25L, qty, largeRangeRepItem)!!
         assertEquals(qty - 1.0, reversed, 0.001)
     }
 
@@ -164,5 +184,27 @@ class RotaryQuantityControllerTest {
 
         val papaEst = WatchKarmaEstimator.estimateKarma(decimalPapaItem, 1.5, cfg, null)
         assertEquals(-15.0, papaEst, 0.001)
+    }
+
+    @Test
+    fun directionalEdgeGlowTracksRealChangesIgnoresClampedNoOpsAndEasesToIdle() {
+        val glow = DirectionalEdgeGlowStateMachine(idleTimeoutMs = 400L)
+        assertEquals(EdgeGlowDirection.IDLE, glow.direction)
+
+        // Clamped boundary (min 1 -> 1) must NOT trigger directional glow
+        assertEquals(EdgeGlowDirection.IDLE, glow.onQuantityChanged(1.0, 1.0, 1000L))
+
+        // Real increase triggers INCREASING
+        assertEquals(EdgeGlowDirection.INCREASING, glow.onQuantityChanged(1.0, 2.0, 1100L))
+        assertEquals(EdgeGlowDirection.INCREASING, glow.checkIdleTimeout(1350L))
+
+        // Real decrease switches cleanly to DECREASING
+        assertEquals(EdgeGlowDirection.DECREASING, glow.onQuantityChanged(2.0, 1.0, 1400L))
+
+        // Clamped at min after decreasing must NOT extend or flip away before timeout
+        assertEquals(EdgeGlowDirection.DECREASING, glow.onQuantityChanged(1.0, 1.0, 1450L))
+
+        // Idle timeout returns cleanly to IDLE 400ms after last real change (1400 + 400 = 1800)
+        assertEquals(EdgeGlowDirection.IDLE, glow.checkIdleTimeout(1800L))
     }
 }

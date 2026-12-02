@@ -6,7 +6,7 @@ import androidx.wear.compose.material.MaterialTheme
 
 val SankalpaColorPalette = Colors(
     primary = GoldPrimary,
-    primaryVariant = GoldDark,
+    primaryVariant = GoldBronze,
     secondary = CrimsonPrimary,
     secondaryVariant = CrimsonDark,
     background = BackgroundDark,

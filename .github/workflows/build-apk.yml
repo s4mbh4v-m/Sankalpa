@@ -169,17 +169,56 @@ jobs:
           echo "Using apksigner: $APKSIGNER"
           echo "Using aapt2: $AAPT2"
 
-          "$APKSIGNER" verify --verbose "$PHONE_APK"
-          "$APKSIGNER" verify --verbose "$WEAR_APK"
+          extract_apk_sha256() {
+            local apk_path="$1"
+            local label="$2"
+            local verify_output=""
+            local digest=""
 
-          PHONE_SHA256=$("$APKSIGNER" verify --print-certs "$PHONE_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk -F': ' '{print $2}' | tr -d '[:space:]')
-          WEAR_SHA256=$("$APKSIGNER" verify --print-certs "$WEAR_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk -F': ' '{print $2}' | tr -d '[:space:]')
+            verify_output=$("$APKSIGNER" verify --verbose --print-certs "$apk_path" 2>&1)
+            echo "=== $label apksigner verification output ===" >&2
+            printf '%s\n' "$verify_output" >&2
+
+            digest=$(printf '%s\n' "$verify_output" \
+              | tr -d '\r' \
+              | grep -iE '^[[:space:]]*Signer.*SHA-256 digest:' \
+              | head -n 1 \
+              | sed -nE 's/.*digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' \
+              | tr -d '[:space:]:' \
+              | tr '[:upper:]' '[:lower:]' || true)
+
+            if [ -z "$digest" ]; then
+              digest=$(printf '%s\n' "$verify_output" \
+                | tr -d '\r' \
+                | grep -iE 'SHA-256 digest:' \
+                | head -n 1 \
+                | sed -nE 's/.*digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' \
+                | tr -d '[:space:]:' \
+                | tr '[:upper:]' '[:lower:]' || true)
+            fi
+
+            if [ -z "$digest" ]; then
+              local pem_output=""
+              pem_output=$("$APKSIGNER" verify --print-certs-pem "$apk_path" 2>&1 || true)
+              digest=$(printf '%s\n' "$pem_output" \
+                | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/{print; if(/-----END CERTIFICATE-----/) exit}' \
+                | openssl x509 -noout -fingerprint -sha256 2>/dev/null \
+                | sed -nE 's/.*=([0-9a-fA-F:]+).*/\1/p' \
+                | tr -d '[:space:]:' \
+                | tr '[:upper:]' '[:lower:]' || true)
+            fi
+
+            printf '%s' "$digest"
+          }
+
+          PHONE_SHA256=$(extract_apk_sha256 "$PHONE_APK" "Phone APK")
+          WEAR_SHA256=$(extract_apk_sha256 "$WEAR_APK" "Wear APK")
 
           echo "Phone APK SHA-256: $PHONE_SHA256"
           echo "Wear  APK SHA-256: $WEAR_SHA256"
 
-          if [ -z "$PHONE_SHA256" ] || [ -z "$WEAR_SHA256" ]; then
-            echo "Error: Failed to extract SHA-256 signing digest from APKs." >&2
+          if [[ ! "$PHONE_SHA256" =~ ^[0-9a-f]{64}$ ]] || [[ ! "$WEAR_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: Failed to extract valid 64-character SHA-256 signing digest from APKs." >&2
             exit 1
           fi
 

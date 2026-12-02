@@ -6,7 +6,10 @@ import android.util.Log
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.CapabilityInfo
 import com.google.android.gms.wearable.DataClient
+import com.google.android.gms.wearable.DataEvent
+import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.MessageEvent
@@ -21,7 +24,12 @@ import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
-class WearDataLayerClient(private val context: Context) {
+class WearDataLayerClient(
+    private val context: Context,
+    private val onCapabilityBecameReachable: (() -> Unit)? = null,
+    private val onDataConfigReceived: ((String, String) -> Unit)? = null,
+    private val onDataLedgerAckReceived: ((String) -> Unit)? = null
+) {
     private val TAG = "WearDataLayerClient"
     private val appContext = context.applicationContext
     private val messageClient: MessageClient = Wearable.getMessageClient(appContext)
@@ -31,10 +39,31 @@ class WearDataLayerClient(private val context: Context) {
 
     companion object {
         const val PHONE_CAPABILITY = "sankalpa_phone_service"
+        const val PATH_PING = "/sankalpa/ping"
+        const val PATH_GET_CONFIGS = "/sankalpa/get_configs"
+        const val PATH_CREATE_ENTRY = "/sankalpa/create_entry"
+        const val PATH_RECONCILE_STATUS = "/sankalpa/reconcile_status"
+        const val DATA_PATH_CONFIG = "/sankalpa/config"
+        const val DATA_PATH_LEDGER_ACK = "/sankalpa/ledger_ack"
         private const val STATIC_TAG = "WearDataLayerClient"
 
         // Map of clientRequestId -> CompletableDeferred for awaiting asynchronous message responses
         private val pendingResponses = ConcurrentHashMap<String, CompletableDeferred<String>>()
+
+        fun selectPreferredPhoneNode(
+            capabilityNodes: List<NodeInfo>,
+            connectedNodes: List<NodeInfo>
+        ): Pair<String?, String> {
+            val capNode = capabilityNodes.firstOrNull { it.isNearby } ?: capabilityNodes.firstOrNull()
+            if (capNode != null) {
+                return Pair(capNode.id, "CAPABILITY")
+            }
+            val connNode = connectedNodes.firstOrNull { it.isNearby } ?: connectedNodes.firstOrNull()
+            if (connNode != null) {
+                return Pair(connNode.id, "CONNECTED_NODES")
+            }
+            return Pair(null, "NONE")
+        }
 
         fun dispatchIncomingMessage(path: String, rawData: ByteArray) {
             val jsonStr = String(rawData, StandardCharsets.UTF_8)
@@ -64,21 +93,67 @@ class WearDataLayerClient(private val context: Context) {
         dispatchIncomingMessage(event.path, rawData)
     }
 
+    private val capabilityListener = CapabilityClient.OnCapabilityChangedListener { info: CapabilityInfo ->
+        if (info.name == PHONE_CAPABILITY && info.nodes.isNotEmpty()) {
+            Log.i(TAG, "Foreground capability '$PHONE_CAPABILITY' changed (${info.nodes.size} reachable)")
+            onCapabilityBecameReachable?.invoke()
+        }
+    }
+
+    private val dataListener = DataClient.OnDataChangedListener { dataEvents: DataEventBuffer ->
+        try {
+            for (event in dataEvents) {
+                if (event.type != DataEvent.TYPE_CHANGED) continue
+                val path = event.dataItem.uri.path ?: continue
+                val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
+                when (path) {
+                    DATA_PATH_CONFIG -> {
+                        val configJson = dataMap.getString("configJson")
+                        val configVersion = dataMap.getString("configVersion") ?: "v1"
+                        if (!configJson.isNullOrEmpty()) {
+                            onDataConfigReceived?.invoke(configVersion, configJson)
+                        }
+                    }
+                    DATA_PATH_LEDGER_ACK -> {
+                        val ackJson = dataMap.getString("ackJson")
+                        if (!ackJson.isNullOrEmpty()) {
+                            onDataLedgerAckReceived?.invoke(ackJson)
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in foreground DataClient listener", e)
+        } finally {
+            dataEvents.release()
+        }
+    }
+
     init {
         try {
             messageClient.addListener(messageListener)
                 .addOnSuccessListener { Log.d(TAG, "Message listener registered successfully") }
                 .addOnFailureListener { Log.e(TAG, "Failed to register message listener", it) }
+
+            capabilityClient.addListener(capabilityListener, PHONE_CAPABILITY)
+                .addOnSuccessListener { Log.d(TAG, "Capability listener registered for $PHONE_CAPABILITY") }
+                .addOnFailureListener { Log.w(TAG, "Failed to register capability listener", it) }
+
+            dataClient.addListener(dataListener)
+                .addOnSuccessListener { Log.d(TAG, "DataClient listener registered") }
+                .addOnFailureListener { Log.w(TAG, "Failed to register DataClient listener", it) }
         } catch (e: Exception) {
-            Log.e(TAG, "Exception registering message listener", e)
+            Log.e(TAG, "Exception registering Wearable Data Layer listeners", e)
         }
     }
 
     fun release() {
         try {
             messageClient.removeListener(messageListener)
+            capabilityClient.removeListener(capabilityListener, PHONE_CAPABILITY)
+            dataClient.removeListener(dataListener)
         } catch (e: Exception) {
-            Log.e(TAG, "Error removing message listener", e)
+            Log.e(TAG, "Error removing Wearable Data Layer listeners", e)
         }
     }
 
@@ -88,32 +163,31 @@ class WearDataLayerClient(private val context: Context) {
     }
 
     private suspend fun resolveTargetNode(): Pair<String?, String> {
-        try {
+        val capNodes = try {
             val capabilityInfo = capabilityClient.getCapability(
                 PHONE_CAPABILITY,
                 CapabilityClient.FILTER_REACHABLE
             ).await()
-
-            val capNode = capabilityInfo.nodes.firstOrNull { it.isNearby }
-                ?: capabilityInfo.nodes.firstOrNull()
-
-            if (capNode != null) {
-                Log.i(TAG, "Resolved phone node via capability '$PHONE_CAPABILITY': ${capNode.displayName} (${capNode.id})")
-                return Pair(capNode.id, "CAPABILITY")
-            }
+            capabilityInfo.nodes.map { NodeInfo(it.id, it.displayName, it.isNearby) }
         } catch (e: Exception) {
             Log.w(TAG, "Capability query for '$PHONE_CAPABILITY' failed: ${e.message}")
+            emptyList()
+        }
+
+        if (capNodes.isNotEmpty()) {
+            val resolved = selectPreferredPhoneNode(capNodes, emptyList())
+            Log.i(TAG, "Resolved phone node via capability '$PHONE_CAPABILITY': ${resolved.first}")
+            return resolved
         }
 
         return try {
             val nodes = nodeClient.connectedNodes.await()
-            val primary = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
-            if (primary != null) {
-                Log.i(TAG, "Resolved phone node via connectedNodes fallback: ${primary.displayName} (${primary.id})")
-                Pair(primary.id, "CONNECTED_NODES")
-            } else {
-                Pair(null, "NONE")
+            val connNodes = nodes.map { NodeInfo(it.id, it.displayName, it.isNearby) }
+            val resolved = selectPreferredPhoneNode(emptyList(), connNodes)
+            if (resolved.first != null) {
+                Log.i(TAG, "Resolved phone node via connectedNodes fallback: ${resolved.first}")
             }
+            resolved
         } catch (e: Exception) {
             Log.e(TAG, "Error querying connected nodes", e)
             Pair(null, "ERROR: ${e.message}")
@@ -209,7 +283,11 @@ class WearDataLayerClient(private val context: Context) {
                 }
             } else {
                 errorMsg = "Ping timed out"
-                errorDetail = "Phone node '$targetName' did not respond within 4s."
+                errorDetail = if (!capFound) {
+                    "Phone node '$targetName' did not respond within 4s and capability '$PHONE_CAPABILITY' was not detected. Ensure both phone & watch APKs come from the same build/signing key."
+                } else {
+                    "Phone node '$targetName' did not respond within 4s."
+                }
             }
         } else {
             errorMsg = "Phone unreachable"

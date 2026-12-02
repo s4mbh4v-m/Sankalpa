@@ -157,20 +157,20 @@ class RotaryQuantityController(
         lastEventTimeMs = uptimeMillis
         accumulatedPixels += verticalScrollPixels
 
-        var detents = 0
-        while (abs(accumulatedPixels) >= detentThresholdPx) {
-            accumulatedPixels -= direction * detentThresholdPx
-            detents++
-        }
-
-        if (detents == 0) {
+        if (abs(accumulatedPixels) < detentThresholdPx) {
             return null
         }
 
-        // On slow/deliberate turns (>= 140ms) or immediate direction reversals, a single
-        // hardware bezel click on Galaxy Watch can emit 64–128px; clamp to strictly 1 unit
-        // and discard excess residual pixels so slow turning is ALWAYS 1 unit per detent.
-        if (dtMs >= 140L || isDirectionReversal) {
+        // Treat each physical/haptic rotary click (>= threshold in one event) as a single discrete tick
+        // so large Samsung Watch pixel impulses (e.g. 64–128px) never multiply step * 3 in one tick.
+        if (abs(verticalScrollPixels) >= detentThresholdPx) {
+            accumulatedPixels = 0f
+        } else {
+            accumulatedPixels -= direction * detentThresholdPx
+        }
+
+        // Slow/deliberate turns (>= 150ms) or direction reversals always give crisp 1-unit precision.
+        if (dtMs >= 150L || isDirectionReversal) {
             accumulatedPixels = 0f
             fastStreak = 0
             val nextValue = QuantityValidator.clamp(currentValue + direction.toDouble(), item)
@@ -178,39 +178,69 @@ class RotaryQuantityController(
         }
 
         val maxQty = QuantityValidator.effectiveMax(item)
-        val unitStepPerDetent = computeAdaptiveStep(dtMs, detents, maxQty)
+        val unitStep = computeAdaptiveStep(dtMs, maxQty)
 
-        val delta = direction * detents * unitStepPerDetent
-        val nextValue = QuantityValidator.clamp(currentValue + delta, item)
+        val nextValue = QuantityValidator.clamp(currentValue + (direction * unitStep), item)
         return if (nextValue != currentValue) nextValue else currentValue
     }
 
-    private fun computeAdaptiveStep(dtMs: Long, detentsInBurst: Int, maxQty: Double): Double {
-        // Slow turn (>= 140ms between events) ALWAYS gives crisp 1-unit precision
-        if (dtMs >= 140L && detentsInBurst == 1) {
+    /**
+     * Gradual progressive acceleration curve:
+     *  - Slow (>= 150ms): 1 unit
+     *  - Moderate (85..149ms): 1 -> 2 -> 5 -> 10 (caps at 10)
+     *  - Faster (50..84ms): 1 -> 2 -> 5 -> 10 -> 25
+     *  - Very fast (33..49ms): 1 -> 2 -> 5 -> 10 -> 25 -> 50
+     *  - Extremely fast (<= 32ms sustained >= 12 ticks, maxQty >= 2000): reaches 100 gradually
+     */
+    private fun computeAdaptiveStep(dtMs: Long, maxQty: Double): Double {
+        if (dtMs >= 150L) {
             fastStreak = 0
             return 1.0
         }
 
-        fastStreak = (fastStreak + detentsInBurst).coerceAtMost(24)
+        fastStreak = (fastStreak + 1).coerceAtMost(40)
 
-        return when {
-            // Very fast sustained spin -> large jump so 5,000+ values are effortless
-            (dtMs < 35L || detentsInBurst >= 3) && fastStreak >= 5 -> when {
-                maxQty >= 1000.0 -> 100.0
-                maxQty >= 200.0 -> 25.0
-                else -> 5.0
+        val uncappedStep = when {
+            dtMs <= 32L -> when {
+                fastStreak >= 12 -> 100.0
+                fastStreak >= 9 -> 50.0
+                fastStreak >= 7 -> 25.0
+                fastStreak >= 4 -> 10.0
+                fastStreak >= 3 -> 5.0
+                fastStreak >= 2 -> 2.0
+                else -> 1.0
             }
-            // Fast spin -> medium-high step
-            (dtMs < 65L || detentsInBurst >= 2) && fastStreak >= 2 -> when {
-                maxQty >= 1000.0 -> 25.0
-                maxQty >= 200.0 -> 10.0
-                maxQty > 30.0 -> 5.0
-                else -> 2.0
+            dtMs < 50L -> when {
+                fastStreak >= 10 -> 50.0
+                fastStreak >= 7 -> 25.0
+                fastStreak >= 4 -> 10.0
+                fastStreak >= 3 -> 5.0
+                fastStreak >= 2 -> 2.0
+                else -> 1.0
             }
-            // Moderate turn -> gentle step-up only after consecutive turns
-            dtMs < 140L && fastStreak >= 2 -> if (maxQty > 30.0) 5.0 else 2.0
-            else -> 1.0
+            dtMs < 85L -> when {
+                fastStreak >= 8 -> 25.0
+                fastStreak >= 4 -> 10.0
+                fastStreak >= 3 -> 5.0
+                fastStreak >= 2 -> 2.0
+                else -> 1.0
+            }
+            else -> when {
+                fastStreak >= 6 -> 10.0
+                fastStreak >= 4 -> 5.0
+                fastStreak >= 2 -> 2.0
+                else -> 1.0
+            }
         }
+
+        val maxStepForItem = when {
+            maxQty >= 2000.0 -> 100.0
+            maxQty >= 500.0 -> 50.0
+            maxQty >= 200.0 -> 10.0
+            maxQty > 30.0 -> 5.0
+            else -> 2.0
+        }
+
+        return minOf(uncappedStep, maxStepForItem)
     }
 }

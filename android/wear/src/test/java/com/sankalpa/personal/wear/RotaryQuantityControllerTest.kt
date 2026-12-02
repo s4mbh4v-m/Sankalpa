@@ -5,8 +5,13 @@ import com.sankalpa.personal.wear.data.WatchKarmaEstimator
 import com.sankalpa.personal.wear.data.WatchTypeItem
 import com.sankalpa.personal.wear.presentation.input.DirectionalEdgeGlowStateMachine
 import com.sankalpa.personal.wear.presentation.input.EdgeGlowDirection
+import com.sankalpa.personal.wear.presentation.input.EdgeGlowVisualSpec
 import com.sankalpa.personal.wear.presentation.input.QuantityValidator
 import com.sankalpa.personal.wear.presentation.input.RotaryQuantityController
+import com.sankalpa.personal.wear.presentation.theme.CrimsonBright
+import com.sankalpa.personal.wear.presentation.theme.CrimsonEmber
+import com.sankalpa.personal.wear.presentation.theme.GoldBright
+import com.sankalpa.personal.wear.presentation.theme.GoldPrimary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -96,7 +101,7 @@ class RotaryQuantityControllerTest {
     fun slowAnticlockwiseAlwaysDecrementsByOneUnitAndClampsAboveZero() {
         val controller = RotaryQuantityController(detentThresholdPx = 36f)
         var qty = 2.0
-        var time = 1000L
+        val time = 1000L
 
         qty = controller.onRotaryScroll(-36f, time + 200L, qty, durationItem)!!
         assertEquals(1.0, qty, 0.001)
@@ -104,6 +109,76 @@ class RotaryQuantityControllerTest {
         // Next decrement must clamp at 1 (never 0 or negative)
         qty = controller.onRotaryScroll(-36f, time + 400L, qty, durationItem)!!
         assertEquals(1.0, qty, 0.001)
+    }
+
+    @Test
+    fun quarterTurnFastSpinStaysControlledAndDoesNotJumpToMax() {
+        val controller = RotaryQuantityController(detentThresholdPx = 36f)
+        var qty = 30.0
+        var time = 2000L
+
+        // 8-tick quarter-turn fast burst with typical 64px Samsung detent impulses
+        for (i in 1..8) {
+            time += 25L
+            qty = controller.onRotaryScroll(64f, time, qty, durationItem) ?: qty
+        }
+
+        // Controlled progressive curve: 30 + 1 + 1 + 2 + 5 + 10 + 10 + 10 + 25 = 94 (never jumping near 1440)
+        assertEquals(94.0, qty, 0.001)
+        assertTrue(qty < 200.0)
+    }
+
+    @Test
+    fun moderateAndFasterSpinsFollowGradualStepTiers() {
+        val moderateController = RotaryQuantityController(detentThresholdPx = 36f)
+        var modQty = 1.0
+        var modTime = 1000L
+        var lastModDelta = 0.0
+
+        for (i in 1..10) {
+            modTime += 110L
+            val next = moderateController.onRotaryScroll(36f, modTime, modQty, largeRangeRepItem)!!
+            lastModDelta = next - modQty
+            assertTrue("Moderate speed step should never exceed 10, got $lastModDelta", lastModDelta <= 10.0)
+            modQty = next
+        }
+        assertEquals(10.0, lastModDelta, 0.001)
+        assertEquals(57.0, modQty, 0.001)
+
+        val fasterController = RotaryQuantityController(detentThresholdPx = 36f)
+        var fastQty = 1.0
+        var fastTime = 5000L
+        var lastFastDelta = 0.0
+
+        for (i in 1..12) {
+            fastTime += 65L
+            val next = fasterController.onRotaryScroll(64f, fastTime, fastQty, largeRangeRepItem)!!
+            lastFastDelta = next - fastQty
+            assertTrue("Faster speed step (<85ms) should not reach 50, got $lastFastDelta", lastFastDelta <= 25.0)
+            fastQty = next
+        }
+        assertEquals(25.0, lastFastDelta, 0.001)
+        assertEquals(150.0, fastQty, 0.001)
+    }
+
+    @Test
+    fun durationItemCapsMaxAdaptiveStepAtFiftyEvenDuringExtremeSpin() {
+        val controller = RotaryQuantityController(detentThresholdPx = 36f)
+        var qty = 1.0
+        var time = 1000L
+        var maxObservedStep = 0.0
+
+        for (i in 1..25) {
+            time += 20L
+            val next = controller.onRotaryScroll(128f, time, qty, durationItem)!!
+            val delta = next - qty
+            if (delta > maxObservedStep) {
+                maxObservedStep = delta
+            }
+            qty = next
+        }
+
+        assertEquals(50.0, maxObservedStep, 0.001)
     }
 
     @Test
@@ -188,7 +263,7 @@ class RotaryQuantityControllerTest {
 
     @Test
     fun directionalEdgeGlowTracksRealChangesIgnoresClampedNoOpsAndEasesToIdle() {
-        val glow = DirectionalEdgeGlowStateMachine(idleTimeoutMs = 400L)
+        val glow = DirectionalEdgeGlowStateMachine(idleTimeoutMs = 450L)
         assertEquals(EdgeGlowDirection.IDLE, glow.direction)
 
         // Clamped boundary (min 1 -> 1) must NOT trigger directional glow
@@ -198,13 +273,52 @@ class RotaryQuantityControllerTest {
         assertEquals(EdgeGlowDirection.INCREASING, glow.onQuantityChanged(1.0, 2.0, 1100L))
         assertEquals(EdgeGlowDirection.INCREASING, glow.checkIdleTimeout(1350L))
 
-        // Real decrease switches cleanly to DECREASING
+        // Rapid reversal switches cleanly to DECREASING and resets idle timer to 1400
         assertEquals(EdgeGlowDirection.DECREASING, glow.onQuantityChanged(2.0, 1.0, 1400L))
 
         // Clamped at min after decreasing must NOT extend or flip away before timeout
         assertEquals(EdgeGlowDirection.DECREASING, glow.onQuantityChanged(1.0, 1.0, 1450L))
+        assertEquals(EdgeGlowDirection.DECREASING, glow.checkIdleTimeout(1800L))
 
-        // Idle timeout returns cleanly to IDLE 400ms after last real change (1400 + 400 = 1800)
-        assertEquals(EdgeGlowDirection.IDLE, glow.checkIdleTimeout(1800L))
+        // Idle timeout returns cleanly to IDLE 450ms after last real change (1400 + 450 = 1850)
+        assertEquals(EdgeGlowDirection.IDLE, glow.checkIdleTimeout(1850L))
+    }
+
+    @Test
+    fun edgeGlowVisualSpecProvidesSmoothMonotonicProgressionAndThemeColors() {
+        val punyaDecreasing = EdgeGlowVisualSpec.compute(isPunya = true, progress = EdgeGlowVisualSpec.PROGRESS_DECREASING)
+        val punyaIdle = EdgeGlowVisualSpec.compute(isPunya = true, progress = EdgeGlowVisualSpec.PROGRESS_IDLE)
+        val punyaIncreasing = EdgeGlowVisualSpec.compute(isPunya = true, progress = EdgeGlowVisualSpec.PROGRESS_INCREASING)
+
+        assertEquals(GoldBright, punyaIdle.coreColor)
+        assertEquals(GoldPrimary, punyaIdle.haloColor)
+
+        // Dimmed on decrease without disappearing, noticeably higher at idle, bright on increase
+        assertTrue(punyaDecreasing.coreAlpha > 0.1f)
+        assertTrue(punyaDecreasing.coreAlpha < punyaIdle.coreAlpha)
+        assertTrue(punyaIdle.coreAlpha < punyaIncreasing.coreAlpha)
+        assertTrue(punyaDecreasing.strokeScale < punyaIdle.strokeScale)
+        assertTrue(punyaIdle.strokeScale < punyaIncreasing.strokeScale)
+
+        // Smooth monotonic interpolation across intermediate points (no abrupt spikes)
+        val samples = listOf(0.0f, 0.15f, 0.35f, 0.65f, 1.0f).map {
+            EdgeGlowVisualSpec.compute(isPunya = true, progress = it)
+        }
+        for (i in 0 until samples.lastIndex) {
+            assertTrue(samples[i].coreAlpha < samples[i + 1].coreAlpha)
+            assertTrue(samples[i].midAlpha < samples[i + 1].midAlpha)
+            assertTrue(samples[i].outerAlpha < samples[i + 1].outerAlpha)
+            assertTrue(samples[i].strokeScale < samples[i + 1].strokeScale)
+        }
+
+        // Papa mode uses Crimson palette with identical smooth brightness curve
+        val papaDecreasing = EdgeGlowVisualSpec.compute(isPunya = false, progress = EdgeGlowVisualSpec.PROGRESS_DECREASING)
+        val papaIdle = EdgeGlowVisualSpec.compute(isPunya = false, progress = EdgeGlowVisualSpec.PROGRESS_IDLE)
+        val papaIncreasing = EdgeGlowVisualSpec.compute(isPunya = false, progress = EdgeGlowVisualSpec.PROGRESS_INCREASING)
+
+        assertEquals(CrimsonBright, papaIdle.coreColor)
+        assertEquals(CrimsonEmber, papaIdle.haloColor)
+        assertTrue(papaDecreasing.coreAlpha > 0.1f && papaDecreasing.coreAlpha < papaIdle.coreAlpha)
+        assertTrue(papaIdle.coreAlpha < papaIncreasing.coreAlpha)
     }
 }

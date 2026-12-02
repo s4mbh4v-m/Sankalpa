@@ -22,9 +22,14 @@ import java.util.UUID
 class WatchSyncManager private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val db = WatchDatabaseHelper.getInstance(appContext)
-    private val client = WearDataLayerClient(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
+    private val client = WearDataLayerClient(
+        context = appContext,
+        onCapabilityBecameReachable = { triggerBackgroundSync("capability_reachable") },
+        onDataConfigReceived = { version, json -> applyConfigDataJson(version, json) },
+        onDataLedgerAckReceived = { ackJson -> applyLedgerAckJson(ackJson) }
+    )
 
     private val _watchConfig = MutableStateFlow(db.loadCachedConfig())
     val watchConfig: StateFlow<WatchConfig> = _watchConfig.asStateFlow()

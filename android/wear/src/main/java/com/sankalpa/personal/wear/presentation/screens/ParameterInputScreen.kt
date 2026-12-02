@@ -61,7 +61,7 @@ fun ParameterInputScreen(
     val fallbackDispatcher = LocalRotaryFallbackDispatcher.current
     val focusRequester = remember { FocusRequester() }
     val rotaryController = remember(item.id) { RotaryQuantityController() }
-    val glowMachine = remember(item.id) { DirectionalEdgeGlowStateMachine(idleTimeoutMs = 400L) }
+    val glowMachine = remember(item.id) { DirectionalEdgeGlowStateMachine(idleTimeoutMs = 450L) }
 
     val valueState = remember(item.id, initialQuantity) {
         mutableDoubleStateOf(QuantityValidator.clamp(initialQuantity, item))
@@ -73,7 +73,6 @@ fun ParameterInputScreen(
     var showKeypad by remember { mutableStateOf(false) }
 
     var glowDirection by remember(item.id) { mutableStateOf(EdgeGlowDirection.IDLE) }
-    var glowIdleNonce by remember(item.id) { mutableIntStateOf(0) }
     var isPlaced by remember { mutableStateOf(false) }
     var hasRotaryFocus by remember { mutableStateOf(false) }
 
@@ -106,17 +105,21 @@ fun ParameterInputScreen(
                 newValue = next,
                 nowMs = SystemClock.uptimeMillis()
             )
-            glowIdleNonce++
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
         return true
     }
 
-    // Automatically ease directional edge glow back to steady baseline after rotation stops
-    LaunchedEffect(glowDirection, glowIdleNonce) {
-        if (glowDirection != EdgeGlowDirection.IDLE) {
-            delay(glowMachine.idleTimeoutMs)
-            glowDirection = glowMachine.checkIdleTimeout(SystemClock.uptimeMillis())
+    // Automatically ease directional edge glow back to steady baseline without restarting on every tick
+    LaunchedEffect(glowDirection) {
+        while (glowDirection != EdgeGlowDirection.IDLE) {
+            val now = SystemClock.uptimeMillis()
+            val remaining = (glowMachine.lastChangeTimeMs + glowMachine.idleTimeoutMs) - now
+            if (remaining <= 0L) {
+                glowDirection = glowMachine.checkIdleTimeout(now)
+                break
+            }
+            delay(remaining)
         }
     }
 

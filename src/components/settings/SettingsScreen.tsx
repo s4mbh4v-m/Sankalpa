@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useLedger } from '../../context/LedgerContext';
 import {
   ActivityTypeConfig,
@@ -12,6 +12,7 @@ import {
   RoundingRule,
   ActivityCalculationMethod,
   ConsumptionChargingMethod,
+  StreakThreshold,
 } from '../../types';
 import {
   Sliders,
@@ -36,6 +37,7 @@ import {
   FolderOpen,
   Share2,
   AlertCircle,
+  AlertTriangle,
   Wine,
 } from 'lucide-react';
 import {
@@ -44,6 +46,9 @@ import {
   calculateLedgerBalance,
   createActivityWithTransaction,
   createConsumptionWithTransaction,
+  getActivityStreakSummary,
+  normalizeStreakConfig,
+  validateStreakConfig,
   reverseTransaction,
   DEFAULT_SETTINGS,
 } from '../../engine/pointsEngine';
@@ -53,9 +58,20 @@ import {
   BackupExportOutcome,
   formatByteSize,
 } from '../../services/backupService';
+import {
+  analyzeBackupForImport,
+  BackupImportPreview,
+  evaluateCurrentBackupReadiness,
+} from '../../services/backupIntegrity';
 import { PunyaSymbol, PapaSymbol } from '../common/SacredSymbols';
 
 export type SettingsSection = 'activities' | 'consumptions' | 'rules' | 'limits' | 'data';
+
+interface StreakThresholdDraft {
+  id: string;
+  minDaysText: string;
+  multiplierText: string;
+}
 
 interface SettingsScreenProps {
   onOpenInstallModal: () => void;
@@ -69,7 +85,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSectionChange,
 }) => {
   const {
+    activities,
+    consumptions,
+    transactions,
     settings,
+    preferences,
     updateSettings,
     addActivityType,
     updateActivityType,
@@ -129,6 +149,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [actRepetitionRounding, setActRepetitionRounding] = useState<RoundingRule>('proportional');
   const [actFixedPoints, setActFixedPoints] = useState(20);
   const [actEarnsPoints, setActEarnsPoints] = useState(true);
+  const [actStreakEnabled, setActStreakEnabled] = useState(false);
+  const [actStreakThresholds, setActStreakThresholds] = useState<StreakThresholdDraft[]>([]);
+  const [actFormError, setActFormError] = useState<string | null>(null);
 
   // Consumption Type Modal (Add / Edit)
   const [editingConsumption, setEditingConsumption] = useState<ConsumptionTypeConfig | null>(null);
@@ -154,20 +177,53 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [cnsDailyLimit, setCnsDailyLimit] = useState<number | undefined>(undefined);
   const [cnsWeeklyLimit, setCnsWeeklyLimit] = useState<number | undefined>(undefined);
 
-  // Global Rules Local State
+  // Global Rules Local State (synced with imported/updated settings)
   const [localMultipliers, setLocalMultipliers] = useState(settings.intensityMultipliers);
   const [localBonusThreshold, setLocalBonusThreshold] = useState(
     settings.bonusRules.durationBonusThresholdMinutes
   );
   const [localBonusPoints, setLocalBonusPoints] = useState(settings.bonusRules.durationBonusPoints);
 
+  React.useEffect(() => {
+    setLocalMultipliers(settings.intensityMultipliers);
+    setLocalBonusThreshold(settings.bonusRules.durationBonusThresholdMinutes);
+    setLocalBonusPoints(settings.bonusRules.durationBonusPoints);
+  }, [settings]);
+
   // Import / Clear Modal States
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importJsonText, setImportJsonText] = useState('');
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
-  const [importPreview, setImportPreview] = useState<any | null>(null);
+  const [importPreview, setImportPreview] = useState<BackupImportPreview | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
+
+  const backupReadiness = useMemo(
+    () =>
+      evaluateCurrentBackupReadiness({
+        settings,
+        preferences,
+      }),
+    [settings, preferences]
+  );
+
+  const activityStreakSummaries = useMemo(() => {
+    const reversedIds = new Set(
+      transactions.filter((t) => t.activityId && t.status === 'reversed').map((t) => t.activityId!)
+    );
+    const map = new Map<string, ReturnType<typeof getActivityStreakSummary>>();
+    for (const actType of settings.activityTypes) {
+      map.set(
+        actType.id,
+        getActivityStreakSummary({
+          activityConfig: actType,
+          existingActivities: activities,
+          reversedActivityIds: reversedIds,
+        })
+      );
+    }
+    return map;
+  }, [settings.activityTypes, activities, transactions]);
 
   // SAF Backup States
   const [backupLocation, setBackupLocation] = useState<BackupLocationInfo | null>(null);
@@ -208,6 +264,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setActRepetitionRounding('proportional');
     setActFixedPoints(20);
     setActEarnsPoints(true);
+    setActStreakEnabled(false);
+    setActStreakThresholds([]);
+    setActFormError(null);
     setIsActivityModalOpen(true);
   };
 
@@ -225,18 +284,85 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setActRepetitionRounding(act.repetitionRounding || 'proportional');
     setActFixedPoints(act.fixedPoints || 20);
     setActEarnsPoints(act.earnsPoints !== false);
+    setActStreakEnabled(Boolean(act.streakConfig?.enabled));
+    setActStreakThresholds(
+      act.streakConfig?.thresholds
+        ? act.streakConfig.thresholds.map((t) => ({
+            id: t.id,
+            minDaysText: String(t.minDays),
+            multiplierText: String(t.multiplier),
+          }))
+        : []
+    );
+    setActFormError(null);
     setIsActivityModalOpen(true);
   };
 
   // Save Activity Form
   const handleSaveActivityType = async (e: React.FormEvent) => {
     e.preventDefault();
+    setActFormError(null);
     if (!actName.trim()) return;
+
+    let normalizedStreak: ActivityTypeConfig['streakConfig'];
+    if (actStreakEnabled || actStreakThresholds.length > 0) {
+      if (actStreakEnabled && actStreakThresholds.length === 0) {
+        setActFormError('At least one streak threshold is required when streak bonus is enabled.');
+        return;
+      }
+
+      const parsedThresholds: StreakThreshold[] = [];
+      for (let i = 0; i < actStreakThresholds.length; i++) {
+        const draft = actStreakThresholds[i];
+        const daysStr = draft.minDaysText.trim();
+        const multStr = draft.multiplierText.trim();
+
+        if (!daysStr || !/^\d+$/.test(daysStr)) {
+          setActFormError(`Tier ${i + 1}: Minimum days must be a whole number >= 1.`);
+          return;
+        }
+        const minDays = Number(daysStr);
+        if (!Number.isFinite(minDays) || !Number.isInteger(minDays) || minDays < 1) {
+          setActFormError(`Tier ${i + 1}: Minimum days must be a whole number >= 1.`);
+          return;
+        }
+
+        const multiplier = multStr ? Number(multStr) : NaN;
+        if (!multStr || !Number.isFinite(multiplier)) {
+          setActFormError(`Tier ${i + 1}: Multiplier must be a valid number of at least 1.0x.`);
+          return;
+        }
+        if (multiplier < 1.0) {
+          setActFormError(`Tier ${i + 1}: Streak multiplier must be at least 1.0x.`);
+          return;
+        }
+
+        parsedThresholds.push({
+          id: draft.id || `st_${minDays}`,
+          minDays,
+          multiplier,
+        });
+      }
+
+      const validation = validateStreakConfig({
+        enabled: actStreakEnabled,
+        thresholds: parsedThresholds,
+      });
+      if (!validation.valid) {
+        setActFormError(validation.error || 'Invalid streak configuration.');
+        return;
+      }
+
+      normalizedStreak = normalizeStreakConfig({
+        enabled: actStreakEnabled,
+        thresholds: parsedThresholds,
+      });
+    }
 
     const payload: Omit<ActivityTypeConfig, 'id'> = {
       name: actName.trim(),
       category: actCategory,
-      iconName: 'Activity',
+      iconName: editingActivity?.iconName || 'Activity',
       enabled: editingActivity ? editingActivity.enabled : true,
       earnsPoints: actEarnsPoints,
       calculationMethod: actMethod,
@@ -248,14 +374,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       pointsPerRepetitionInterval: actMethod === 'repetition' ? actPointsPerRepetition : undefined,
       repetitionRounding: actMethod === 'repetition' ? actRepetitionRounding : undefined,
       fixedPoints: actMethod === 'fixed' ? actFixedPoints : undefined,
+      streakConfig: normalizedStreak,
     };
 
-    if (editingActivity) {
-      await updateActivityType(editingActivity.id, payload);
-    } else {
-      await addActivityType(payload);
+    try {
+      if (editingActivity) {
+        await updateActivityType(editingActivity.id, payload);
+      } else {
+        await addActivityType(payload);
+      }
+      setIsActivityModalOpen(false);
+    } catch (err: any) {
+      setActFormError(err?.message || 'Unable to save activity configuration.');
     }
-    setIsActivityModalOpen(false);
   };
 
   // Open Consumption Modal
@@ -665,6 +796,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 methodSummary = `Fixed ${type.fixedPoints} Karma`;
               }
 
+              const streakSummary = activityStreakSummaries.get(type.id);
+
               return (
                 <div
                   key={type.id}
@@ -674,8 +807,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       : 'bg-[#151210]/60 border-[#2a2218] opacity-60'
                   }`}
                 >
-                  <div className="flex-1">
-                    <div className="flex items-center gap-2">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-bold text-[#F2EBDD] font-serif text-xs">{type.name}</span>
                       <span className="text-[10px] uppercase font-bold text-[#A69B89] font-sans">
                         {type.calculationMethod}
@@ -687,6 +820,25 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       )}
                     </div>
                     <p className="text-[11px] text-[#C6A45C] font-mono mt-0.5 font-medium">{methodSummary}</p>
+                    {type.streakConfig?.enabled && streakSummary && (
+                      <p className="text-[10px] text-[#E6DAC3] mt-1 font-mono tabular-nums flex items-center gap-1 flex-wrap">
+                        <Flame className="w-3 h-3 text-[#C6A45C] shrink-0" />
+                        <span>
+                          Streak: {streakSummary.currentStreakDays}d ({streakSummary.currentMultiplier}x)
+                        </span>
+                        {streakSummary.nextThreshold && streakSummary.daysToNextThreshold && (
+                          <span className="text-[#A69B89]">
+                            · Next {streakSummary.nextThreshold.minDays}d ({streakSummary.nextThreshold.multiplier}x) in{' '}
+                            {streakSummary.daysToNextThreshold}d
+                          </span>
+                        )}
+                        {streakSummary.atRiskToday && (
+                          <span className="text-amber-300/90">
+                            · Log today for Day {streakSummary.streakIfLoggedToday}
+                          </span>
+                        )}
+                      </p>
+                    )}
                     {type.description && (
                       <p className="text-[10px] text-slate-400 mt-0.5">{type.description}</p>
                     )}
@@ -954,14 +1106,35 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         <div className="space-y-4">
           {/* Backup Box with Technology-Inspired Styling */}
           <div className="bg-[#0e1118]/90 border border-[#202738] rounded-3xl p-5 space-y-4 shadow-xl backdrop-blur-md relative overflow-hidden">
-            <div className="flex items-center gap-2 pb-2 border-b border-[#1c2333]">
-              <Database className="w-4 h-4 text-[#C6A45C]" />
-              <h3 className="text-xs font-serif font-bold text-[#F2EBDD] uppercase tracking-wider">JSON Backup &amp; Recovery</h3>
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#1c2333]">
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-[#C6A45C]" />
+                <h3 className="text-xs font-serif font-bold text-[#F2EBDD] uppercase tracking-wider">
+                  JSON Backup &amp; Recovery
+                </h3>
+              </div>
+              <span
+                className={`text-[10px] font-mono font-semibold flex items-center gap-1 ${
+                  backupReadiness.isComplete ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    backupReadiness.isComplete ? 'bg-emerald-400' : 'bg-amber-300'
+                  }`}
+                />
+                <span>{backupReadiness.label}</span>
+              </span>
             </div>
 
-            <p className="text-xs text-[#8e95a5]">
-              Export a verified JSON backup including all activities, consumptions, ledger transactions, custom types, rules, preferences, and receipts.
-            </p>
+            <div className="space-y-1.5">
+              <p className="text-xs text-[#8e95a5]">
+                Exports complete application state (Schema v3) including ledger history, custom Activity &amp; Consumption configurations, streak multipliers, rules, preferences, and receipts.
+              </p>
+              <p className="text-[11px] font-mono text-[#a3abbd]">
+                Snapshot scope: {activities.length} activities · {consumptions.length} consumptions · {transactions.length} txs · {settings.activityTypes.length} disciplines ({backupReadiness.streakConfigsCount} w/ streaks) · {settings.consumptionTypes.length} temptations
+              </p>
+            </div>
 
             {/* Backup Destination Selector (Android Storage Access Framework) */}
             {backupService.isNativeAndroid() && (
@@ -1346,6 +1519,160 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 </div>
               )}
 
+              {/* ACTIVITY-SPECIFIC STREAK MULTIPLIER CONFIG */}
+              <div className="p-3 bg-[#15241c] rounded-2xl border border-[#22382c] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={actStreakEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setActStreakEnabled(checked);
+                        setActFormError(null);
+                        if (checked && actStreakThresholds.length === 0) {
+                          setActStreakThresholds([
+                            { id: 'st_8', minDaysText: '8', multiplierText: '1.2' },
+                            { id: 'st_29', minDaysText: '29', multiplierText: '1.5' },
+                          ]);
+                        }
+                      }}
+                      className="rounded accent-emerald-500"
+                    />
+                    <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Flame className="w-3.5 h-3.5 text-[#C6A45C]" />
+                      <span>Enable Streak Bonus</span>
+                    </span>
+                  </label>
+
+                  {actStreakEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActFormError(null);
+                        const maxMinDay = actStreakThresholds.reduce((max, t) => {
+                          const parsed = parseInt(t.minDaysText.trim(), 10);
+                          return Number.isFinite(parsed) && parsed > max ? parsed : max;
+                        }, 0);
+                        setActStreakThresholds((prev) => [
+                          ...prev,
+                          {
+                            id: `st_${Date.now()}_${prev.length}`,
+                            minDaysText: String(maxMinDay > 0 ? maxMinDay + 7 : 8),
+                            multiplierText: '1.2',
+                          },
+                        ]);
+                      }}
+                      className="px-2.5 py-1 bg-[#1b3326] hover:bg-[#234131] border border-emerald-700/40 rounded-lg text-[11px] font-semibold text-emerald-300 flex items-center gap-1"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Tier</span>
+                    </button>
+                  )}
+                </div>
+
+                {!actStreakEnabled && actStreakThresholds.length > 0 && (
+                  <p className="text-[10px] text-slate-400">
+                    Streak tracking is disabled ({actStreakThresholds.length} saved tier
+                    {actStreakThresholds.length === 1 ? '' : 's'} preserved).
+                  </p>
+                )}
+
+                {actStreakEnabled && (
+                  <div className="space-y-2 pt-1">
+                    {actStreakThresholds.length === 0 ? (
+                      <p className="text-[11px] text-amber-300/90 italic">
+                        Add at least one threshold (Day &gt;= 1, Multiplier &gt;= 1.0x) to enable streak bonuses, or uncheck Enable Streak Bonus.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="grid grid-cols-[1fr_1fr_auto] gap-2 text-[10px] uppercase tracking-wider text-slate-400 px-1">
+                          <span>From Day (&gt;=)</span>
+                          <span>Multiplier (x, min 1.0)</span>
+                          <span className="w-7" />
+                        </div>
+                        {actStreakThresholds.map((tier, idx) => (
+                          <div key={tier.id} className="grid grid-cols-[1fr_1fr_auto] gap-2 items-center">
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min="1"
+                              step="1"
+                              value={tier.minDaysText}
+                              onChange={(e) => {
+                                setActFormError(null);
+                                const raw = e.target.value;
+                                setActStreakThresholds((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, minDaysText: raw } : row
+                                  )
+                                );
+                              }}
+                              onBlur={() => {
+                                setActStreakThresholds((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, minDaysText: row.minDaysText.trim() } : row
+                                  )
+                                );
+                              }}
+                              aria-label={`Threshold ${idx + 1} minimum days`}
+                              className="w-full h-8 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-white text-center"
+                            />
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min="1.0"
+                              step="0.05"
+                              value={tier.multiplierText}
+                              onChange={(e) => {
+                                setActFormError(null);
+                                const raw = e.target.value;
+                                setActStreakThresholds((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, multiplierText: raw } : row
+                                  )
+                                );
+                              }}
+                              onBlur={() => {
+                                setActStreakThresholds((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? { ...row, multiplierText: row.multiplierText.trim() }
+                                      : row
+                                  )
+                                );
+                              }}
+                              aria-label={`Threshold ${idx + 1} multiplier`}
+                              className="w-full h-8 bg-[#0c1410] border border-[#233b2e] rounded-lg px-2 font-mono text-emerald-300 font-bold text-center"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActFormError(null);
+                                setActStreakThresholds((prev) => prev.filter((_, i) => i !== idx));
+                              }}
+                              aria-label={`Delete threshold ${idx + 1}`}
+                              className="w-7 h-8 flex items-center justify-center rounded-lg bg-rose-950/30 hover:bg-rose-950/60 border border-rose-800/30 text-rose-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      Highest matching tier applies (no stacking, min 1.0x). Consecutive days advance at most once per calendar day; missing a day resets to Day 1.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {actFormError && (
+                <p className="text-xs text-rose-300 bg-rose-950/50 border border-rose-700/50 rounded-xl p-2.5">
+                  {actFormError}
+                </p>
+              )}
+
               <p className="text-[10px] text-slate-400 italic pt-1">
                 Note: Updating settings applies to future activity logs. Historical transactions retain their original values.
               </p>
@@ -1670,8 +1997,17 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-in fade-in duration-150"
         >
-          <div className="w-full max-w-md bg-[#121c17] border border-[#21352a] rounded-3xl p-5 shadow-2xl text-slate-100 space-y-4">
-            <h3 className="text-sm font-semibold text-slate-100">Safe Backup Recovery</h3>
+          <div className="w-full max-w-md bg-[#121c17] border border-[#21352a] rounded-3xl p-5 shadow-2xl text-slate-100 max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-100">Safe Backup Recovery</h3>
+              <button
+                type="button"
+                onClick={() => setIsImportModalOpen(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
             <input
               type="file"
@@ -1685,26 +2021,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 r.onload = (ev) => {
                   const txt = ev.target?.result as string;
                   setImportJsonText(txt);
-                  try {
-                    const parsed = JSON.parse(txt);
-                    if (
-                      !parsed ||
-                      parsed.appName !== 'Nasha Ledger' ||
-                      !Array.isArray(parsed.activities) ||
-                      !Array.isArray(parsed.consumptions) ||
-                      !Array.isArray(parsed.transactions)
-                    ) {
-                      setImportError('Unrecognized backup file format.');
-                      return;
-                    }
-                    setImportPreview({
-                      acts: parsed.activities.length,
-                      cons: parsed.consumptions.length,
-                      txs: parsed.transactions.length,
-                    });
-                  } catch {
-                    setImportError('Invalid JSON file.');
+                  const analyzed = analyzeBackupForImport(txt, {
+                    activities,
+                    consumptions,
+                    transactions,
+                  });
+                  if (!analyzed.valid) {
+                    setImportError(analyzed.error || 'Unrecognized backup file format.');
+                    return;
                   }
+                  setImportPreview(analyzed);
                 };
                 r.readAsText(file);
               }}
@@ -1718,10 +2044,65 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             )}
 
             {importPreview && (
-              <div className="p-3 bg-[#17251f] rounded-xl text-xs space-y-1">
-                <p>· Activities: {importPreview.acts}</p>
-                <p>· Consumptions: {importPreview.cons}</p>
-                <p>· Transactions: {importPreview.txs}</p>
+              <div className="space-y-2.5 text-xs">
+                <div className="p-3 bg-[#17251f] border border-[#233a2f] rounded-xl space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#233a2f]">
+                    <span
+                      className={`font-semibold ${
+                        importPreview.completeness === 'complete' ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {importPreview.completenessLabel}
+                    </span>
+                    {importPreview.exportedAt && (
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {new Date(importPreview.exportedAt).toLocaleDateString()}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-slate-200">
+                    <div>Activities: {importPreview.activitiesCount}</div>
+                    <div>Consumptions: {importPreview.consumptionsCount}</div>
+                    <div>Ledger Txs: {importPreview.transactionsCount}</div>
+                    <div>Receipts: {importPreview.receiptsCount}</div>
+                    <div>
+                      Disciplines:{' '}
+                      {importPreview.hasExplicitActivityTypes
+                        ? `${importPreview.activityTypesCount} (${importPreview.streakEnabledCount} streaks)`
+                        : 'Not in file'}
+                    </div>
+                    <div>
+                      Temptations:{' '}
+                      {importPreview.hasExplicitConsumptionTypes
+                        ? `${importPreview.consumptionTypesCount} (${importPreview.alcoholConfiguredCount} alc)`
+                        : 'Not in file'}
+                    </div>
+                  </div>
+                </div>
+
+                {importPreview.warnings.length > 0 && (
+                  <div className="p-2.5 bg-amber-950/30 border border-amber-700/40 rounded-xl text-[11px] text-amber-200 space-y-1">
+                    {importPreview.warnings.map((w, idx) => (
+                      <p key={idx}>· {w}</p>
+                    ))}
+                  </div>
+                )}
+
+                {importMode === 'replace' && importPreview.existingTotalRecordsCount > 0 ? (
+                  <div className="p-2.5 bg-rose-950/35 border border-rose-700/45 rounded-xl text-[11px] text-rose-200 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <span>
+                      Replace mode overwrites all {importPreview.existingTotalRecordsCount} existing ledger records and applies all backup configurations atomically.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="p-2.5 bg-emerald-950/30 border border-emerald-700/40 rounded-xl text-[11px] text-emerald-200">
+                    {importMode === 'merge'
+                      ? `Merge adds +${importPreview.mergeNewActivitiesCount} activities, +${importPreview.mergeNewConsumptionsCount} consumptions, +${importPreview.mergeNewTransactionsCount} txs (deduped) and restores custom configurations.`
+                      : 'Replace restores an exact clean snapshot of ledger records & configurations.'}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1735,7 +2116,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     : 'bg-[#15231c] border-[#22372b] text-slate-400'
                 }`}
               >
-                Merge (Add missing only)
+                <div>Merge</div>
+                <div className="text-[10px] font-normal opacity-80">Add missing + configs</div>
               </button>
               <button
                 type="button"
@@ -1746,7 +2128,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     : 'bg-[#15231c] border-[#22372b] text-slate-400'
                 }`}
               >
-                Replace (Clean restore)
+                <div>Replace</div>
+                <div className="text-[10px] font-normal opacity-80">Clean full restore</div>
               </button>
             </div>
 

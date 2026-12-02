@@ -157,9 +157,24 @@ fun ResultScreen(
 
                     if (!isAuthoritative) {
                         Text(
-                            text = "(Estimated locally)",
+                            text = if (isPunyaEntry) {
+                                "Est. excl. streaks · Final set by phone"
+                            } else {
+                                "Offline estimate · Final set by phone"
+                            },
                             color = TextMuted,
-                            fontSize = 8.sp
+                            fontSize = 7.5.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = "Final Karma from phone",
+                            color = SuccessGreen,
+                            fontSize = 7.5.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1
                         )
                     }
 

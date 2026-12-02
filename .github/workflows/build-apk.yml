@@ -35,10 +35,15 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          packages: 'platform-tools platforms;android-36'
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Typecheck and run TypeScript unit tests
+        run: |
+          bun run lint
+          bun run test
 
       - name: Build web application
         run: bun run build
@@ -82,10 +87,117 @@ jobs:
           chmod +x android/gradlew
           echo "Gradle wrapper and Android build files verified."
 
-      - name: Build Android Phone and Wear Debug APKs with Gradle
+      - name: Validate and decode persistent signing keystore
+        env:
+          SANKALPA_KEYSTORE_BASE64: ${{ secrets.SANKALPA_KEYSTORE_BASE64 }}
+          SANKALPA_KEYSTORE_PASSWORD: ${{ secrets.SANKALPA_KEYSTORE_PASSWORD }}
+          SANKALPA_KEY_ALIAS: ${{ secrets.SANKALPA_KEY_ALIAS }}
+          SANKALPA_KEY_PASSWORD: ${{ secrets.SANKALPA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -z "${SANKALPA_KEYSTORE_BASE64:-}" ] && MISSING+=("SANKALPA_KEYSTORE_BASE64")
+          [ -z "${SANKALPA_KEYSTORE_PASSWORD:-}" ] && MISSING+=("SANKALPA_KEYSTORE_PASSWORD")
+          [ -z "${SANKALPA_KEY_ALIAS:-}" ] && MISSING+=("SANKALPA_KEY_ALIAS")
+          [ -z "${SANKALPA_KEY_PASSWORD:-}" ] && MISSING+=("SANKALPA_KEY_PASSWORD")
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required GitHub repository secret(s): ${MISSING[*]}" >&2
+            echo "Persistent APK signing is required. Configure all four secrets in Repository Settings -> Secrets and variables -> Actions." >&2
+            exit 1
+          fi
+
+          # Remove any default debug keystore so ephemeral fallback can never occur silently
+          rm -f ~/.android/debug.keystore
+
+          KEYSTORE_PATH="$RUNNER_TEMP/sankalpa-persistent.keystore"
+          if ! printf '%s' "$SANKALPA_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH" 2>/dev/null; then
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: SANKALPA_KEYSTORE_BASE64 could not be decoded as valid Base64." >&2
+            exit 1
+          fi
+
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: Decoded signing keystore file is empty." >&2
+            exit 1
+          fi
+
+          chmod 600 "$KEYSTORE_PATH"
+
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -alias "$SANKALPA_KEY_ALIAS" -storepass:env SANKALPA_KEYSTORE_PASSWORD >/dev/null 2>&1; then
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: Signing keystore validation failed (invalid keystore, wrong SANKALPA_KEYSTORE_PASSWORD, or SANKALPA_KEY_ALIAS not found)." >&2
+            exit 1
+          fi
+
+          echo "SANKALPA_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "SANKALPA_REQUIRE_PERSISTENT_SIGNING=true" >> "$GITHUB_ENV"
+          echo "Persistent signing keystore validated and prepared."
+
+      - name: Run Android unit tests and build Phone and Wear Debug APKs
+        env:
+          SANKALPA_KEYSTORE_FILE: ${{ env.SANKALPA_KEYSTORE_FILE }}
+          SANKALPA_KEYSTORE_PASSWORD: ${{ secrets.SANKALPA_KEYSTORE_PASSWORD }}
+          SANKALPA_KEY_ALIAS: ${{ secrets.SANKALPA_KEY_ALIAS }}
+          SANKALPA_KEY_PASSWORD: ${{ secrets.SANKALPA_KEY_PASSWORD }}
+          SANKALPA_REQUIRE_PERSISTENT_SIGNING: 'true'
         run: |
           cd android
-          ./gradlew :app:assembleDebug :wear:assembleDebug --no-daemon --stacktrace
+          ./gradlew :app:testDebugUnitTest :wear:testDebugUnitTest :app:assembleDebug :wear:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify shared APK signing certificate and package IDs
+        run: |
+          set -euo pipefail
+          PHONE_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          WEAR_APK="android/wear/build/outputs/apk/debug/wear-debug.apk"
+
+          if [ ! -f "$PHONE_APK" ] || [ ! -f "$WEAR_APK" ]; then
+            echo "Error: Expected Phone or Wear APK output missing." >&2
+            exit 1
+          fi
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name "aapt2" 2>/dev/null | sort -V | tail -n 1 || true)
+
+          if [ -z "$APKSIGNER" ] || [ -z "$AAPT2" ]; then
+            echo "Error: Could not locate apksigner or aapt2 in $ANDROID_HOME/build-tools." >&2
+            ls -la "$ANDROID_HOME/build-tools" >&2 || true
+            exit 1
+          fi
+
+          echo "Using apksigner: $APKSIGNER"
+          echo "Using aapt2: $AAPT2"
+
+          "$APKSIGNER" verify --verbose "$PHONE_APK"
+          "$APKSIGNER" verify --verbose "$WEAR_APK"
+
+          PHONE_SHA256=$("$APKSIGNER" verify --print-certs "$PHONE_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk -F': ' '{print $2}' | tr -d '[:space:]')
+          WEAR_SHA256=$("$APKSIGNER" verify --print-certs "$WEAR_APK" | grep "Signer #1 certificate SHA-256 digest:" | awk -F': ' '{print $2}' | tr -d '[:space:]')
+
+          echo "Phone APK SHA-256: $PHONE_SHA256"
+          echo "Wear  APK SHA-256: $WEAR_SHA256"
+
+          if [ -z "$PHONE_SHA256" ] || [ -z "$WEAR_SHA256" ]; then
+            echo "Error: Failed to extract SHA-256 signing digest from APKs." >&2
+            exit 1
+          fi
+
+          if [ "$PHONE_SHA256" != "$WEAR_SHA256" ]; then
+            echo "ERROR: Phone and Wear APKs were signed with different certificates!" >&2
+            exit 1
+          fi
+
+          PHONE_PKG=$("$AAPT2" dump packagename "$PHONE_APK" | tr -d '[:space:]')
+          WEAR_PKG=$("$AAPT2" dump packagename "$WEAR_APK" | tr -d '[:space:]')
+
+          echo "Phone applicationId: $PHONE_PKG"
+          echo "Wear  applicationId: $WEAR_PKG"
+
+          if [ "$PHONE_PKG" != "com.sankalpa.personal" ] || [ "$WEAR_PKG" != "com.sankalpa.personal" ]; then
+            echo "ERROR: Package ID mismatch (expected com.sankalpa.personal on both APKs)." >&2
+            exit 1
+          fi
 
       - name: Upload Phone Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -102,4 +214,12 @@ jobs:
           path: android/wear/build/outputs/apk/debug/wear-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Clean up temporary signing keystore
+        if: always()
+        run: |
+          if [ -n "${SANKALPA_KEYSTORE_FILE:-}" ] && [ -f "$SANKALPA_KEYSTORE_FILE" ]; then
+            rm -f "$SANKALPA_KEYSTORE_FILE"
+          fi
+
 

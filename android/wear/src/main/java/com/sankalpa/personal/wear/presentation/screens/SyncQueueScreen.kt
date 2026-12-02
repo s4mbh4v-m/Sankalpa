@@ -227,8 +227,14 @@ fun SyncQueueScreen(
                                         color = TextSecondary,
                                         fontSize = 9.sp
                                     )
+                                    val isEstimate = entry.authoritativeKarma == null && entry.syncStatus != SyncStatus.REJECTED
+                                    val karmaDisplay = if (isEstimate) {
+                                        "~$sign${QuantityValidator.formatQuantity(karmaVal)} est."
+                                    } else {
+                                        "$sign${QuantityValidator.formatQuantity(karmaVal)}"
+                                    }
                                     Text(
-                                        text = "$sign${QuantityValidator.formatQuantity(karmaVal)}",
+                                        text = karmaDisplay,
                                         color = if (karmaVal >= 0) GoldPrimary else CrimsonBright,
                                         fontSize = 9.sp,
                                         fontWeight = FontWeight.SemiBold

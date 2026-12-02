@@ -5,6 +5,7 @@
 
 import {
   ActivityRecord,
+  ActivityStreakConfig,
   ActivityTypeConfig,
   ConsumptionRecord,
   ConsumptionTypeConfig,
@@ -12,6 +13,7 @@ import {
   LedgerTransaction,
   PointsEngineSettings,
   RoundingRule,
+  StreakThreshold,
 } from '../types';
 
 export const DEFAULT_ACTIVITY_TYPES: ActivityTypeConfig[] = [
@@ -267,7 +269,326 @@ export function applyRounding(value: number, rule: RoundingRule = 'proportional'
 }
 
 /**
- * Calculates activity points based on the activity's configured calculation method.
+ * Converts a Date or timestamp string to local calendar date key (YYYY-MM-DD).
+ */
+export function toLocalDateKey(input: Date | string): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Shifts a YYYY-MM-DD local date key by deltaDays using local noon to remain immune to DST switches.
+ */
+export function shiftLocalDateKey(dateKey: string, deltaDays: number): string {
+  const parts = dateKey.split('-').map((p) => Number(p));
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return '';
+  const [y, m, d] = parts;
+  const shifted = new Date(y, m - 1, d + deltaDays, 12, 0, 0);
+  return toLocalDateKey(shifted);
+}
+
+/**
+ * Validates an activity-specific streak configuration without silently coercing invalid values.
+ * - Rejects multipliers below 1.0
+ * - Rejects non-integer or < 1 minimum days
+ * - Rejects duplicate day thresholds
+ * - Requires at least one valid threshold when enabled is true
+ */
+export function validateStreakConfig(config?: ActivityStreakConfig): {
+  valid: boolean;
+  error?: string;
+} {
+  if (!config) return { valid: true };
+
+  const thresholds = Array.isArray(config.thresholds) ? config.thresholds : [];
+  if (config.enabled && thresholds.length === 0) {
+    return {
+      valid: false,
+      error: 'At least one streak threshold is required when streak bonus is enabled.',
+    };
+  }
+
+  const seenDays = new Set<number>();
+  for (const t of thresholds) {
+    const minDays = Number(t?.minDays);
+    if (!Number.isFinite(minDays) || !Number.isInteger(minDays) || minDays < 1) {
+      return {
+        valid: false,
+        error: 'Streak threshold minimum days must be a whole number >= 1.',
+      };
+    }
+    const multiplier = Number(t?.multiplier);
+    if (!Number.isFinite(multiplier) || multiplier < 1.0) {
+      return {
+        valid: false,
+        error: 'Streak multiplier must be at least 1.0x.',
+      };
+    }
+    if (seenDays.has(minDays)) {
+      return {
+        valid: false,
+        error: `Duplicate streak threshold on Day ${minDays}. Each tier must start on a unique day.`,
+      };
+    }
+    seenDays.add(minDays);
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Validates and sorts activity-specific streak thresholds ascending by minDays.
+ */
+export function normalizeStreakConfig(config?: ActivityStreakConfig): ActivityStreakConfig | undefined {
+  if (!config) return undefined;
+  const deduped = new Map<number, StreakThreshold>();
+  for (const t of config.thresholds || []) {
+    const rawMinDays = Number(t.minDays);
+    const multiplier = Number(t.multiplier);
+    if (
+      Number.isFinite(rawMinDays) &&
+      Number.isInteger(rawMinDays) &&
+      rawMinDays >= 1 &&
+      Number.isFinite(multiplier) &&
+      multiplier >= 1.0
+    ) {
+      deduped.set(rawMinDays, {
+        id: t.id || `st_${rawMinDays}`,
+        minDays: rawMinDays,
+        multiplier: roundTo2(multiplier),
+      });
+    }
+  }
+  const sorted = Array.from(deduped.values()).sort((a, b) => a.minDays - b.minDays);
+  return {
+    enabled: Boolean(config.enabled),
+    thresholds: sorted,
+  };
+}
+
+/**
+ * Resolves the highest applicable streak threshold for a given consecutive-day streak count.
+ * Multiple thresholds never stack; only the single highest threshold matching minDays <= streakDays applies.
+ */
+export function resolveStreakMultiplier(
+  streakDays: number,
+  streakConfig?: ActivityStreakConfig
+): {
+  multiplier: number;
+  appliedThreshold?: StreakThreshold;
+  nextThreshold?: StreakThreshold;
+  daysToNextThreshold?: number;
+  tierLabel?: string;
+} {
+  const normalized = normalizeStreakConfig(streakConfig);
+  if (!normalized || !normalized.enabled) {
+    return { multiplier: 1.0 };
+  }
+
+  const effectiveDays = Math.max(0, Math.floor(streakDays));
+  let appliedThreshold: StreakThreshold | undefined;
+  let nextThreshold: StreakThreshold | undefined;
+
+  for (const t of normalized.thresholds) {
+    if (effectiveDays >= t.minDays) {
+      appliedThreshold = t;
+    } else if (!nextThreshold) {
+      nextThreshold = t;
+    }
+  }
+
+  const multiplier = appliedThreshold ? appliedThreshold.multiplier : 1.0;
+  const daysToNextThreshold =
+    nextThreshold && effectiveDays >= 0
+      ? Math.max(1, nextThreshold.minDays - effectiveDays)
+      : undefined;
+  const tierLabel =
+    effectiveDays >= 1 ? `Day ${effectiveDays} · ${multiplier}x` : undefined;
+
+  return {
+    multiplier,
+    appliedThreshold,
+    nextThreshold,
+    daysToNextThreshold,
+    tierLabel,
+  };
+}
+
+/**
+ * Computes consecutive calendar-day streak count anchored on a target entry's recorded local calendar day.
+ * - Independent per activity typeId
+ * - Reversed transactions are excluded from active streak history
+ * - Same-day entries share the same streak day count and tier without advancing >1/day
+ * - Missing at least one calendar day resets streak to Day 1
+ */
+export function computeActivityStreakForTimestamp(params: {
+  activityTypeId: string;
+  timestamp: string;
+  existingActivities: ActivityRecord[];
+  excludeActivityId?: string;
+  reversedActivityIds?: Set<string>;
+}): {
+  streakDays: number;
+  dateKey: string;
+  recordedOnSameDayCount: number;
+  previousDateKey: string | null;
+} {
+  const targetDateKey = toLocalDateKey(params.timestamp);
+  if (!targetDateKey) {
+    return {
+      streakDays: 1,
+      dateKey: '',
+      recordedOnSameDayCount: 0,
+      previousDateKey: null,
+    };
+  }
+
+  const daySet = new Set<string>();
+  let recordedOnSameDayCount = 0;
+
+  for (const act of params.existingActivities) {
+    if (act.typeId !== params.activityTypeId) continue;
+    if (params.excludeActivityId && act.id === params.excludeActivityId) continue;
+    if (params.reversedActivityIds && params.reversedActivityIds.has(act.id)) continue;
+
+    const actDay = toLocalDateKey(act.timestamp);
+    if (!actDay) continue;
+    daySet.add(actDay);
+    if (actDay === targetDateKey) {
+      recordedOnSameDayCount += 1;
+    }
+  }
+
+  let streakDays = 1;
+  let cursor = shiftLocalDateKey(targetDateKey, -1);
+  let previousDateKey: string | null = daySet.has(cursor) ? cursor : null;
+
+  while (cursor && daySet.has(cursor)) {
+    streakDays += 1;
+    cursor = shiftLocalDateKey(cursor, -1);
+  }
+
+  return {
+    streakDays,
+    dateKey: targetDateKey,
+    recordedOnSameDayCount,
+    previousDateKey,
+  };
+}
+
+export interface ActivityStreakSummary {
+  activityTypeId: string;
+  enabled: boolean;
+  currentStreakDays: number;
+  longestStreakDays: number;
+  isLoggedToday: boolean;
+  atRiskToday: boolean;
+  streakIfLoggedToday: number;
+  currentMultiplier: number;
+  ifLoggedTodayMultiplier: number;
+  ifLoggedTodayTierLabel?: string;
+  appliedThreshold?: StreakThreshold;
+  nextThreshold?: StreakThreshold;
+  daysToNextThreshold?: number;
+  totalUniqueDays: number;
+}
+
+/**
+ * Computes current live streak status, next tier, days remaining, and longest streak for an activity type.
+ */
+export function getActivityStreakSummary(params: {
+  activityConfig: ActivityTypeConfig;
+  existingActivities: ActivityRecord[];
+  reversedActivityIds?: Set<string>;
+  referenceDate?: Date;
+}): ActivityStreakSummary {
+  const refDate = params.referenceDate || new Date();
+  const todayKey = toLocalDateKey(refDate);
+  const yesterdayKey = shiftLocalDateKey(todayKey, -1);
+  const normalized = normalizeStreakConfig(params.activityConfig.streakConfig);
+  const enabled = Boolean(normalized?.enabled);
+
+  const daySet = new Set<string>();
+  for (const act of params.existingActivities) {
+    if (act.typeId !== params.activityConfig.id) continue;
+    if (params.reversedActivityIds && params.reversedActivityIds.has(act.id)) continue;
+    const key = toLocalDateKey(act.timestamp);
+    if (key) daySet.add(key);
+  }
+
+  const isLoggedToday = Boolean(todayKey && daySet.has(todayKey));
+  const hasYesterday = Boolean(yesterdayKey && daySet.has(yesterdayKey));
+
+  let currentStreakDays = 0;
+  if (isLoggedToday) {
+    currentStreakDays = 1;
+    let cursor = shiftLocalDateKey(todayKey, -1);
+    while (cursor && daySet.has(cursor)) {
+      currentStreakDays += 1;
+      cursor = shiftLocalDateKey(cursor, -1);
+    }
+  } else if (hasYesterday) {
+    currentStreakDays = 1;
+    let cursor = shiftLocalDateKey(yesterdayKey, -1);
+    while (cursor && daySet.has(cursor)) {
+      currentStreakDays += 1;
+      cursor = shiftLocalDateKey(cursor, -1);
+    }
+  }
+
+  // Compute longest consecutive streak across all history
+  let longestStreakDays = 0;
+  const sortedDays = Array.from(daySet).sort();
+  let run = 0;
+  let prevDay = '';
+  for (const day of sortedDays) {
+    if (prevDay && shiftLocalDateKey(prevDay, 1) === day) {
+      run += 1;
+    } else {
+      run = 1;
+    }
+    if (run > longestStreakDays) longestStreakDays = run;
+    prevDay = day;
+  }
+
+  const atRiskToday = !isLoggedToday && currentStreakDays > 0;
+  const streakIfLoggedToday = isLoggedToday ? Math.max(1, currentStreakDays) : currentStreakDays + 1;
+
+  const currentResolved = resolveStreakMultiplier(
+    currentStreakDays > 0 ? currentStreakDays : 1,
+    normalized
+  );
+  const todayResolved = resolveStreakMultiplier(streakIfLoggedToday, normalized);
+
+  const effectiveCurrentMultiplier = currentStreakDays > 0 ? currentResolved.multiplier : 1.0;
+  const referenceStreakForNext = currentStreakDays > 0 ? currentStreakDays : 0;
+  const nextResolution = resolveStreakMultiplier(referenceStreakForNext, normalized);
+
+  return {
+    activityTypeId: params.activityConfig.id,
+    enabled,
+    currentStreakDays,
+    longestStreakDays,
+    isLoggedToday,
+    atRiskToday,
+    streakIfLoggedToday,
+    currentMultiplier: effectiveCurrentMultiplier,
+    ifLoggedTodayMultiplier: todayResolved.multiplier,
+    ifLoggedTodayTierLabel: todayResolved.tierLabel,
+    appliedThreshold: currentStreakDays > 0 ? currentResolved.appliedThreshold : undefined,
+    nextThreshold: nextResolution.nextThreshold,
+    daysToNextThreshold: nextResolution.daysToNextThreshold,
+    totalUniqueDays: daySet.size,
+  };
+}
+
+/**
+ * Calculates activity Karma based on the activity's configured calculation method
+ * and optional per-activity streak context.
  */
 export function calculateActivityPoints(
   activityConfig: ActivityTypeConfig,
@@ -276,10 +597,19 @@ export function calculateActivityPoints(
     repetitions?: number;
     intensity?: IntensityLevel;
   },
-  settings: PointsEngineSettings = DEFAULT_SETTINGS
+  settings: PointsEngineSettings = DEFAULT_SETTINGS,
+  streakContext?: {
+    streakDays: number;
+  }
 ): {
   basePoints: number;
   durationBonus: number;
+  basePointsBeforeStreak: number;
+  streakDays?: number;
+  streakMultiplier: number;
+  streakBonusPoints: number;
+  streakTierLabel?: string;
+  thresholdMinDays?: number;
   totalPoints: number;
   breakdown: string;
 } {
@@ -287,27 +617,36 @@ export function calculateActivityPoints(
     return {
       basePoints: 0,
       durationBonus: 0,
+      basePointsBeforeStreak: 0,
+      streakMultiplier: 1.0,
+      streakBonusPoints: 0,
       totalPoints: 0,
       breakdown: `${activityConfig.name} (Karma earning disabled)`,
     };
   }
 
+  let basePoints = 0;
+  let durationBonus = 0;
+  let baseBreakdown = '';
+
   // Method 1: Fixed reward
   if (activityConfig.calculationMethod === 'fixed') {
     const fixedPts = activityConfig.fixedPoints ?? 0;
-    return {
-      basePoints: fixedPts,
-      durationBonus: 0,
-      totalPoints: fixedPts,
-      breakdown: `Fixed reward: ${fixedPts} Karma`,
-    };
-  }
-
-  // Method 2: Repetition-based
-  if (activityConfig.calculationMethod === 'repetition') {
+    basePoints = fixedPts;
+    baseBreakdown = `Fixed reward: ${fixedPts} Karma`;
+  } else if (activityConfig.calculationMethod === 'repetition') {
+    // Method 2: Repetition-based
     const reps = params.repetitions ?? 0;
     if (reps <= 0) {
-      return { basePoints: 0, durationBonus: 0, totalPoints: 0, breakdown: '0 repetitions' };
+      return {
+        basePoints: 0,
+        durationBonus: 0,
+        basePointsBeforeStreak: 0,
+        streakMultiplier: 1.0,
+        streakBonusPoints: 0,
+        totalPoints: 0,
+        breakdown: '0 repetitions',
+      };
     }
 
     const intervalCount = activityConfig.repetitionIntervalCount || 1;
@@ -315,52 +654,82 @@ export function calculateActivityPoints(
     const intervals = reps / intervalCount;
     const effectiveIntervals = applyRounding(intervals, activityConfig.repetitionRounding || 'proportional');
 
-    const totalPoints = Math.round(effectiveIntervals * pointsPerInterval * 10) / 10;
-    const breakdown = `${reps} reps (${pointsPerInterval} Karma per ${intervalCount} reps, ${activityConfig.repetitionRounding || 'proportional'})`;
+    basePoints = Math.round(effectiveIntervals * pointsPerInterval * 10) / 10;
+    baseBreakdown = `${reps} reps (${pointsPerInterval} Karma per ${intervalCount} reps, ${activityConfig.repetitionRounding || 'proportional'})`;
+  } else {
+    // Method 3: Duration-based
+    const duration = params.durationMinutes ?? 0;
+    if (duration <= 0) {
+      return {
+        basePoints: 0,
+        durationBonus: 0,
+        basePointsBeforeStreak: 0,
+        streakMultiplier: 1.0,
+        streakBonusPoints: 0,
+        totalPoints: 0,
+        breakdown: '0 minutes',
+      };
+    }
 
-    return {
-      basePoints: totalPoints,
-      durationBonus: 0,
-      totalPoints,
-      breakdown,
-    };
+    const intervalMinutes = activityConfig.durationIntervalMinutes || 1;
+    const pointsPerInterval = activityConfig.pointsPerDurationInterval || 0;
+    const intervals = duration / intervalMinutes;
+    const effectiveIntervals = applyRounding(intervals, activityConfig.durationRounding || 'proportional');
+
+    const intensityMultiplier =
+      activityConfig.hasIntensityMultiplier && params.intensity
+        ? settings.intensityMultipliers[params.intensity] ?? 1.0
+        : 1.0;
+
+    const rawBasePoints = effectiveIntervals * pointsPerInterval * intensityMultiplier;
+    basePoints = Math.round(rawBasePoints * 10) / 10;
+
+    if (
+      settings.bonusRules.durationBonusThresholdMinutes > 0 &&
+      duration >= settings.bonusRules.durationBonusThresholdMinutes
+    ) {
+      durationBonus = settings.bonusRules.durationBonusPoints;
+    }
+
+    baseBreakdown = `${duration}m (${pointsPerInterval} Karma / ${intervalMinutes}m, ${activityConfig.durationRounding || 'proportional'})${
+      intensityMultiplier !== 1.0 ? ` × ${intensityMultiplier}x` : ''
+    }${durationBonus > 0 ? ` + ${durationBonus} Karma milestone` : ''}`;
   }
 
-  // Method 3: Duration-based
-  const duration = params.durationMinutes ?? 0;
-  if (duration <= 0) {
-    return { basePoints: 0, durationBonus: 0, totalPoints: 0, breakdown: '0 minutes' };
+  const basePointsBeforeStreak = Math.round((basePoints + durationBonus) * 10) / 10;
+
+  let streakMultiplier = 1.0;
+  let streakTierLabel: string | undefined;
+  let thresholdMinDays: number | undefined;
+  let streakDays: number | undefined;
+
+  if (activityConfig.streakConfig?.enabled && streakContext && streakContext.streakDays >= 1) {
+    streakDays = streakContext.streakDays;
+    const resolved = resolveStreakMultiplier(streakContext.streakDays, activityConfig.streakConfig);
+    streakMultiplier = resolved.multiplier;
+    streakTierLabel = resolved.tierLabel;
+    thresholdMinDays = resolved.appliedThreshold?.minDays;
   }
 
-  const intervalMinutes = activityConfig.durationIntervalMinutes || 1;
-  const pointsPerInterval = activityConfig.pointsPerDurationInterval || 0;
-  const intervals = duration / intervalMinutes;
-  const effectiveIntervals = applyRounding(intervals, activityConfig.durationRounding || 'proportional');
+  const totalPoints = Math.round(basePointsBeforeStreak * streakMultiplier * 10) / 10;
+  const streakBonusPoints = Math.round((totalPoints - basePointsBeforeStreak) * 10) / 10;
 
-  const intensityMultiplier =
-    activityConfig.hasIntensityMultiplier && params.intensity
-      ? settings.intensityMultipliers[params.intensity] ?? 1.0
-      : 1.0;
-
-  const rawBasePoints = effectiveIntervals * pointsPerInterval * intensityMultiplier;
-  const basePoints = Math.round(rawBasePoints * 10) / 10;
-
-  let durationBonus = 0;
-  if (
-    settings.bonusRules.durationBonusThresholdMinutes > 0 &&
-    duration >= settings.bonusRules.durationBonusThresholdMinutes
-  ) {
-    durationBonus = settings.bonusRules.durationBonusPoints;
-  }
-
-  const totalPoints = Math.round((basePoints + durationBonus) * 10) / 10;
-  const breakdown = `${duration}m (${pointsPerInterval} Karma / ${intervalMinutes}m, ${activityConfig.durationRounding || 'proportional'})${
-    intensityMultiplier !== 1.0 ? ` × ${intensityMultiplier}x` : ''
-  }${durationBonus > 0 ? ` + ${durationBonus} Karma milestone` : ''}`;
+  const breakdown =
+    streakDays !== undefined && streakMultiplier !== 1.0
+      ? `${baseBreakdown} × ${streakMultiplier}x streak (Day ${streakDays})`
+      : streakDays !== undefined && activityConfig.streakConfig?.enabled
+      ? `${baseBreakdown} · Day ${streakDays} streak (${streakMultiplier}x)`
+      : baseBreakdown;
 
   return {
     basePoints,
     durationBonus,
+    basePointsBeforeStreak,
+    streakDays,
+    streakMultiplier,
+    streakBonusPoints,
+    streakTierLabel,
+    thresholdMinDays,
     totalPoints,
     breakdown,
   };
@@ -651,6 +1020,7 @@ export function createActivityWithTransaction(params: {
   notes?: string;
   settings?: PointsEngineSettings;
   existingTransactions?: LedgerTransaction[];
+  existingActivities?: ActivityRecord[];
 }): { activity: ActivityRecord; transaction: LedgerTransaction } {
   const now = new Date().toISOString();
   const activityId = params.id || `act_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -661,14 +1031,44 @@ export function createActivityWithTransaction(params: {
     throw new Error(`Activity ${activityId} already has an active reward transaction.`);
   }
 
-  const { totalPoints, breakdown } = calculateActivityPoints(
+  const reversedActivityIds = new Set<string>();
+  if (params.existingTransactions) {
+    for (const tx of params.existingTransactions) {
+      if (tx.activityId && tx.status === 'reversed') {
+        reversedActivityIds.add(tx.activityId);
+      }
+    }
+  }
+
+  let streakContext: { streakDays: number } | undefined;
+  if (params.config.streakConfig?.enabled) {
+    const computed = computeActivityStreakForTimestamp({
+      activityTypeId: params.config.id,
+      timestamp: params.timestamp,
+      existingActivities: params.existingActivities || [],
+      excludeActivityId: activityId,
+      reversedActivityIds,
+    });
+    streakContext = { streakDays: computed.streakDays };
+  }
+
+  const {
+    basePointsBeforeStreak,
+    streakDays,
+    streakMultiplier,
+    streakTierLabel,
+    thresholdMinDays,
+    totalPoints,
+    breakdown,
+  } = calculateActivityPoints(
     params.config,
     {
       durationMinutes: params.durationMinutes,
       repetitions: params.repetitions,
       intensity: params.intensity,
     },
-    params.settings
+    params.settings,
+    streakContext
   );
 
   let desc = params.config.name;
@@ -692,6 +1092,14 @@ export function createActivityWithTransaction(params: {
     pointsEarned: totalPoints,
     notes: params.notes,
     transactionId: transactionId,
+    ...(streakDays !== undefined
+      ? {
+          streakDays,
+          streakMultiplierApplied: streakMultiplier,
+          streakTierLabel,
+          basePointsBeforeStreak,
+        }
+      : {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -705,6 +1113,17 @@ export function createActivityWithTransaction(params: {
     activityId: activityId,
     status: 'active',
     notes: breakdown,
+    ...(streakDays !== undefined
+      ? {
+          streakMetadata: {
+            activityTypeId: params.config.id,
+            streakDays,
+            multiplier: streakMultiplier,
+            basePoints: basePointsBeforeStreak,
+            thresholdMinDays,
+          },
+        }
+      : {}),
     createdAt: now,
     updatedAt: now,
   };

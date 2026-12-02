@@ -697,6 +697,7 @@ class WatchBridgeService {
         };
       }
 
+      const existingActivities = await getAllFromStore<ActivityRecord>(STORES.ACTIVITIES);
       const { activity, transaction } = createActivityWithTransaction({
         id: payload.recordId,
         config,
@@ -707,6 +708,7 @@ class WatchBridgeService {
         notes: 'Logged from Galaxy Watch 8',
         settings: this.currentSettings,
         existingTransactions,
+        existingActivities,
       });
 
       activity.clientRequestId = clientRequestId;

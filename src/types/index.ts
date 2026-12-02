@@ -9,6 +9,17 @@ export type RoundingRule = 'proportional' | 'round_down' | 'round_nearest';
 
 export type ActivityCalculationMethod = 'duration' | 'repetition' | 'fixed';
 
+export interface StreakThreshold {
+  id: string;
+  minDays: number;
+  multiplier: number;
+}
+
+export interface ActivityStreakConfig {
+  enabled: boolean;
+  thresholds: StreakThreshold[];
+}
+
 export interface ActivityTypeConfig {
   id: string;
   name: string;
@@ -32,6 +43,9 @@ export interface ActivityTypeConfig {
 
   // C. Fixed reward:
   fixedPoints?: number; // e.g. 25 points flat
+
+  // D. Activity-specific streak bonus:
+  streakConfig?: ActivityStreakConfig;
 }
 
 export interface ActivityRecord {
@@ -47,6 +61,10 @@ export interface ActivityRecord {
   notes?: string;
   transactionId: string; // Links 1-to-1 to ledger transaction
   clientRequestId?: string; // Links to client submission for idempotency tracking
+  streakDays?: number;
+  streakMultiplierApplied?: number;
+  streakTierLabel?: string;
+  basePointsBeforeStreak?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -134,6 +152,13 @@ export interface LedgerTransaction {
   originalTransactionId?: string; // if this is a reversal entry
   reversalReason?: string;
   notes?: string;
+  streakMetadata?: {
+    activityTypeId: string;
+    streakDays: number;
+    multiplier: number;
+    basePoints: number;
+    thresholdMinDays?: number;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -167,16 +192,59 @@ export interface UserPreferences {
   theme: 'dark';
   hasCompletedOnboarding: boolean;
   highContrast: boolean;
+  altarSection?: string;
+  defaultStatsPeriod?: 'daily' | 'weekly' | 'monthly';
 }
 
-export interface AppBackupData {
-  schemaVersion: 1 | 2;
+export interface BackupMetadata {
+  backupVersion: number;
+  appId: string;
+  appDisplayName: string;
+  indexedDbName: string;
+  indexedDbVersion: number;
   exportedAt: string;
-  appName: 'Nasha Ledger';
+  storeNames: string[];
+  completeness: 'complete' | 'partial';
+}
+
+export interface BackupConfigurationsSection {
+  engineSettings: PointsEngineSettings;
+  activityTypes: ActivityTypeConfig[];
+  consumptionTypes: ConsumptionTypeConfig[];
+  intensityMultipliers: Record<IntensityLevel, number>;
+  bonusRules: PointsEngineSettings['bonusRules'];
+  streakConfigurations: Array<{
+    activityTypeId: string;
+    activityName: string;
+    streakConfig: ActivityStreakConfig;
+  }>;
+  additionalSettings?: Array<{ key: string; value: unknown }>;
+}
+
+export interface BackupLedgerSection {
   activities: ActivityRecord[];
   consumptions: ConsumptionRecord[];
   transactions: LedgerTransaction[];
-  settings: PointsEngineSettings;
-  preferences: UserPreferences;
+  idempotencyReceipts: IdempotencyReceipt[];
+}
+
+export interface AppBackupData {
+  schemaVersion: 1 | 2 | 3;
+  exportedAt: string;
+  appName: 'Nasha Ledger';
+  appId?: 'com.sankalpa.personal';
+  activities: ActivityRecord[];
+  consumptions: ConsumptionRecord[];
+  transactions: LedgerTransaction[];
+  settings?: PointsEngineSettings;
+  preferences?: UserPreferences;
   idempotencyReceipts?: IdempotencyReceipt[];
+  settingsStoreRecords?: Array<{ key: string; value: unknown }>;
+  metadata?: BackupMetadata;
+  ledger?: BackupLedgerSection;
+  configurations?: BackupConfigurationsSection;
+  uiState?: {
+    welcomeCompleted?: boolean;
+    altarSection?: string;
+  };
 }

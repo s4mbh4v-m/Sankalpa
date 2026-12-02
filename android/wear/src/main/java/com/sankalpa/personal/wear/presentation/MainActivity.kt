@@ -172,18 +172,12 @@ fun WearApp(syncManager: WatchSyncManager) {
                     item = item,
                     watchConfig = watchConfig,
                     initialQuantity = draftQuantity,
-                    initialIntensity = draftIntensity,
-                    onValueConfirmed = { qty, intensity ->
+                    onValueConfirmed = { qty ->
                         draftQuantity = qty
-                        draftIntensity = intensity
                         navController.navigate(WearRoutes.CONFIRMATION)
                     },
                     onBack = {
-                        // Preserve nothing from abandoned input step? Wait: keeps draftQuantity if re-selecting same type
                         navController.popBackStack()
-                    },
-                    onCancel = {
-                        discardDraftAndReturnHome()
                     }
                 )
             }
@@ -197,18 +191,24 @@ fun WearApp(syncManager: WatchSyncManager) {
                 ConfirmationScreen(
                     item = item,
                     quantity = draftQuantity,
-                    intensity = if (item.hasIntensityMultiplier) draftIntensity else null,
+                    initialIntensity = if (item.hasIntensityMultiplier) draftIntensity else null,
                     watchConfig = watchConfig,
                     connectionState = connectionState,
                     isSubmitting = isSavingEntry,
-                    onSubmit = {
+                    onIntensityChange = { intensity ->
+                        draftIntensity = intensity
+                    },
+                    onSubmit = { confirmedIntensity ->
                         if (!isSavingEntry) {
                             isSavingEntry = true
+                            if (confirmedIntensity != null) {
+                                draftIntensity = confirmedIntensity
+                            }
                             coroutineScope.launch {
                                 val saved = syncManager.saveEntryLocallyAndTriggerSync(
                                     item = item,
                                     quantity = draftQuantity,
-                                    intensity = if (item.hasIntensityMultiplier) draftIntensity else null
+                                    intensity = confirmedIntensity
                                 )
                                 lastSavedClientRequestId = saved.clientRequestId
                                 isSavingEntry = false

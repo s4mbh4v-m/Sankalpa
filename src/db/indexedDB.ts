@@ -348,6 +348,187 @@ export async function saveSetting<T>(key: string, value: T): Promise<void> {
   }
 }
 
+export interface SettingsStoreRecord {
+  key: string;
+  value: unknown;
+}
+
+/**
+ * Reads all key/value records stored in the settings object store (or localStorage fallback).
+ */
+export async function getAllSettingsEntries(): Promise<SettingsStoreRecord[]> {
+  try {
+    const db = await getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORES.SETTINGS, 'readonly');
+      const store = tx.objectStore(STORES.SETTINGS);
+      const request = store.getAll();
+      request.onsuccess = () => resolve((request.result as SettingsStoreRecord[]) || []);
+      request.onerror = () => reject(request.error);
+    });
+  } catch {
+    const ls = getGlobalLocalStorage();
+    if (!ls) return [];
+    const results: SettingsStoreRecord[] = [];
+    for (let i = 0; i < ls.length; i++) {
+      const k = ls.key(i);
+      if (k && k.startsWith('nasha_setting_')) {
+        const settingKey = k.slice('nasha_setting_'.length);
+        try {
+          const raw = ls.getItem(k);
+          if (raw !== null) {
+            results.push({ key: settingKey, value: JSON.parse(raw) });
+          }
+        } catch {
+          // ignore corrupt fallback key
+        }
+      }
+    }
+    return results;
+  }
+}
+
+/**
+ * Atomically replaces all 5 IndexedDB stores in a single readwrite transaction,
+ * rolling back automatically (via IDB abort or snapshot restoration) if any write fails.
+ */
+export async function executeAtomicBackupRestore(params: {
+  activities: ActivityRecord[];
+  consumptions: ConsumptionRecord[];
+  transactions: LedgerTransaction[];
+  idempotencyReceipts: IdempotencyReceipt[];
+  settingsRecords: SettingsStoreRecord[];
+}): Promise<void> {
+  const { activities, consumptions, transactions, idempotencyReceipts, settingsRecords } = params;
+
+  try {
+    const db = await getDB();
+    // Snapshot prior state before mutation in case fallback recovery is needed
+    const [prevActs, prevCons, prevTxs, prevReceipts, prevSettings] = await Promise.all([
+      getAllFromStore<ActivityRecord>(STORES.ACTIVITIES),
+      getAllFromStore<ConsumptionRecord>(STORES.CONSUMPTIONS),
+      getAllFromStore<LedgerTransaction>(STORES.TRANSACTIONS),
+      getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS),
+      getAllSettingsEntries(),
+    ]);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const safeResolve = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        const safeReject = (err: unknown) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
+
+        const tx = db.transaction(
+          [
+            STORES.ACTIVITIES,
+            STORES.CONSUMPTIONS,
+            STORES.TRANSACTIONS,
+            STORES.IDEMPOTENCY_RECEIPTS,
+            STORES.SETTINGS,
+          ],
+          'readwrite'
+        );
+
+        const actStore = tx.objectStore(STORES.ACTIVITIES);
+        const conStore = tx.objectStore(STORES.CONSUMPTIONS);
+        const txStore = tx.objectStore(STORES.TRANSACTIONS);
+        const receiptStore = tx.objectStore(STORES.IDEMPOTENCY_RECEIPTS);
+        const settingsStore = tx.objectStore(STORES.SETTINGS);
+
+        tx.oncomplete = () => safeResolve();
+        tx.onerror = () => safeReject(tx.error || new Error('Atomic backup restore transaction failed'));
+        tx.onabort = () => safeReject(tx.error || new Error('Atomic backup restore transaction aborted'));
+
+        actStore.clear();
+        conStore.clear();
+        txStore.clear();
+        receiptStore.clear();
+        settingsStore.clear();
+
+        for (const a of activities) actStore.put(a);
+        for (const c of consumptions) conStore.put(c);
+        for (const t of transactions) txStore.put(t);
+        for (const r of idempotencyReceipts) receiptStore.put(r);
+        for (const s of settingsRecords) {
+          if (s && typeof s.key === 'string' && s.key.length > 0) {
+            settingsStore.put({ key: s.key, value: s.value });
+          }
+        }
+      });
+    } catch (txErr) {
+      // Best-effort snapshot rollback if transaction failed externally
+      try {
+        await clearAllStores();
+        await Promise.all([
+          bulkPutIntoStore(STORES.ACTIVITIES, prevActs),
+          bulkPutIntoStore(STORES.CONSUMPTIONS, prevCons),
+          bulkPutIntoStore(STORES.TRANSACTIONS, prevTxs),
+          bulkPutIntoStore(STORES.IDEMPOTENCY_RECEIPTS, prevReceipts),
+          ...prevSettings.map((s) => saveSetting(s.key, s.value)),
+        ]);
+      } catch {
+        // IDB transaction abort already rolled back uncommitted changes
+      }
+      throw txErr;
+    }
+  } catch (err) {
+    // Only invoke LocalStorage fallback if IndexedDB itself is unavailable
+    const idb = getGlobalIndexedDB();
+    if (idb) {
+      throw err;
+    }
+
+    const ls = getGlobalLocalStorage();
+    if (!ls) throw err;
+
+    const prevLs = {
+      acts: readFromLocalStorage(LS_KEYS[STORES.ACTIVITIES], []),
+      cons: readFromLocalStorage(LS_KEYS[STORES.CONSUMPTIONS], []),
+      txs: readFromLocalStorage(LS_KEYS[STORES.TRANSACTIONS], []),
+      receipts: readFromLocalStorage(LS_KEYS[STORES.IDEMPOTENCY_RECEIPTS], []),
+    };
+    const prevSettingsEntries = await getAllSettingsEntries();
+
+    try {
+      writeToLocalStorage(LS_KEYS[STORES.ACTIVITIES], activities);
+      writeToLocalStorage(LS_KEYS[STORES.CONSUMPTIONS], consumptions);
+      writeToLocalStorage(LS_KEYS[STORES.TRANSACTIONS], transactions);
+      writeToLocalStorage(LS_KEYS[STORES.IDEMPOTENCY_RECEIPTS], idempotencyReceipts);
+
+      for (let i = ls.length - 1; i >= 0; i--) {
+        const k = ls.key(i);
+        if (k && k.startsWith('nasha_setting_')) {
+          ls.removeItem(k);
+        }
+      }
+      for (const s of settingsRecords) {
+        if (s && typeof s.key === 'string' && s.key.length > 0) {
+          ls.setItem(`nasha_setting_${s.key}`, JSON.stringify(s.value));
+        }
+      }
+    } catch (lsErr) {
+      writeToLocalStorage(LS_KEYS[STORES.ACTIVITIES], prevLs.acts);
+      writeToLocalStorage(LS_KEYS[STORES.CONSUMPTIONS], prevLs.cons);
+      writeToLocalStorage(LS_KEYS[STORES.TRANSACTIONS], prevLs.txs);
+      writeToLocalStorage(LS_KEYS[STORES.IDEMPOTENCY_RECEIPTS], prevLs.receipts);
+      for (const s of prevSettingsEntries) {
+        ls.setItem(`nasha_setting_${s.key}`, JSON.stringify(s.value));
+      }
+      throw lsErr;
+    }
+  }
+}
+
 export interface AtomicEntryResult {
   receipt: IdempotencyReceipt;
   isDuplicate: boolean;

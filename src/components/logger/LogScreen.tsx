@@ -14,6 +14,8 @@ import {
   calculateConsumptionPoints,
   calculateAlcoholMetrics,
   calculateStandardDrinks,
+  computeActivityStreakForTimestamp,
+  getActivityStreakSummary,
   roundTo2,
 } from '../../engine/pointsEngine';
 import {
@@ -25,6 +27,7 @@ import {
   Activity,
   Layers,
   Wine,
+  Flame,
 } from 'lucide-react';
 import { SankalpaEmblem } from '../common/SankalpaEmblem';
 import { PunyaSymbol, PapaSymbol } from '../common/SacredSymbols';
@@ -36,6 +39,8 @@ interface LogScreenProps {
 
 export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeChange }) => {
   const {
+    activities,
+    transactions,
     settings,
     totalPointsBalance,
     addActivity,
@@ -128,9 +133,53 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
   const [showAlcoholFields, setShowAlcoholFields] = useState(false);
   const [consumptionError, setConsumptionError] = useState<string | null>(null);
 
-  // Live points computation for activity
+  const reversedActivityIds = useMemo(
+    () =>
+      new Set(
+        transactions
+          .filter((t) => t.activityId && t.status === 'reversed')
+          .map((t) => t.activityId!)
+      ),
+    [transactions]
+  );
+
+  const selectedActivityStreak = useMemo(() => {
+    if (!selectedActivityConfig) return null;
+    const summary = getActivityStreakSummary({
+      activityConfig: selectedActivityConfig,
+      existingActivities: activities,
+      reversedActivityIds,
+    });
+    const parsedTime = new Date(activityTime);
+    const isoTime = Number.isNaN(parsedTime.getTime())
+      ? new Date().toISOString()
+      : parsedTime.toISOString();
+    const forTimestamp = computeActivityStreakForTimestamp({
+      activityTypeId: selectedActivityConfig.id,
+      timestamp: isoTime,
+      existingActivities: activities,
+      reversedActivityIds,
+    });
+    return { summary, forTimestamp };
+  }, [selectedActivityConfig, activities, reversedActivityIds, activityTime]);
+
+  // Live Karma computation for activity (including activity-specific streak multiplier)
   const liveActivityPoints = useMemo(() => {
-    if (!selectedActivityConfig) return { basePoints: 0, durationBonus: 0, totalPoints: 0, breakdown: '' };
+    if (!selectedActivityConfig) {
+      return {
+        basePoints: 0,
+        durationBonus: 0,
+        basePointsBeforeStreak: 0,
+        streakMultiplier: 1.0,
+        streakBonusPoints: 0,
+        totalPoints: 0,
+        breakdown: '',
+      };
+    }
+    const streakCtx =
+      selectedActivityConfig.streakConfig?.enabled && selectedActivityStreak
+        ? { streakDays: selectedActivityStreak.forTimestamp.streakDays }
+        : undefined;
     return calculateActivityPoints(
       selectedActivityConfig,
       {
@@ -138,9 +187,10 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
         repetitions,
         intensity,
       },
-      settings
+      settings,
+      streakCtx
     );
-  }, [selectedActivityConfig, duration, repetitions, intensity, settings]);
+  }, [selectedActivityConfig, duration, repetitions, intensity, settings, selectedActivityStreak]);
 
   // Live point cost computation for consumption
   const liveConsumptionCost = useMemo(() => {
@@ -255,19 +305,31 @@ export const LogScreen: React.FC<LogScreenProps> = ({ mode = 'activity', onModeC
       {/* ========================================================================= */}
       {mainMode === 'activity' && (
         <form onSubmit={handleLogActivity} className="space-y-4">
-          {/* Live Points Preview Banner (Luminous Gold Illumination) */}
+          {/* Live Karma Preview Banner (Luminous Gold Illumination) */}
           <div className="virtuous-gradient-card rounded-2xl p-4.5 flex items-center justify-between shadow-lg relative overflow-hidden">
             <div className="absolute right-0 top-0 w-32 h-32 bg-[#C6A45C]/10 rounded-bl-full pointer-events-none" />
-            <div>
+            <div className="min-w-0 pr-3">
               <span className="text-[11px] font-bold text-[#C6A45C] uppercase tracking-widest flex items-center gap-1.5 font-serif">
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 <span>Punya Inscribed</span>
               </span>
               <p className="text-xs text-[#E6DAC3] mt-0.5">
                 {liveActivityPoints.breakdown}
               </p>
+              {selectedActivityConfig?.streakConfig?.enabled && selectedActivityStreak && (
+                <p className="text-[11px] text-[#C6A45C] mt-1 flex items-center gap-1.5 font-mono tabular-nums">
+                  <Flame className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Day {selectedActivityStreak.forTimestamp.streakDays} ({liveActivityPoints.streakMultiplier}x)
+                    {selectedActivityStreak.summary.nextThreshold &&
+                    selectedActivityStreak.summary.daysToNextThreshold
+                      ? ` · ${selectedActivityStreak.summary.nextThreshold.minDays}d (${selectedActivityStreak.summary.nextThreshold.multiplier}x) in ${selectedActivityStreak.summary.daysToNextThreshold}d`
+                      : ''}
+                  </span>
+                </p>
+              )}
             </div>
-            <div className="text-right">
+            <div className="text-right shrink-0">
               <span className="text-3xl font-extrabold text-[#F2EBDD] font-mono tabular-nums">
                 +{liveActivityPoints.totalPoints}
               </span>

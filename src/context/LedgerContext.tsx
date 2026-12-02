@@ -28,6 +28,7 @@ import {
   calculateLedgerBalance,
   calculatePointsEarnedOnDay,
   calculatePointsSpentOnDay,
+  computeActivityStreakForTimestamp,
   createActivityWithTransaction,
   createConsumptionWithTransaction,
   reverseTransaction,
@@ -36,9 +37,11 @@ import {
   validateAlcoholDetails,
   sortByTimestampDesc,
   roundTo2,
+  validateStreakConfig,
 } from '../engine/pointsEngine';
 import {
   getAllFromStore,
+  getAllSettingsEntries,
   putIntoStore,
   deleteFromStore,
   bulkPutIntoStore,
@@ -46,8 +49,14 @@ import {
   loadSetting,
   saveSetting,
   executeAtomicEntry,
+  executeAtomicBackupRestore,
   STORES,
 } from '../db/indexedDB';
+import {
+  buildCompleteBackupPayload,
+  prepareRestorePlan,
+  validateBackupPayloadBeforeExport,
+} from '../services/backupIntegrity';
 import { watchBridgeService } from '../services/watchBridgeService';
 import { generateSampleData } from '../data/sampleData';
 
@@ -226,19 +235,41 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => {
     async function init() {
       try {
-        const [loadedActs, loadedCons, loadedTxs, loadedSettings, loadedPrefs] = await Promise.all([
+        const [loadedActs, loadedCons, loadedTxs, allSettingRows, loadedPrefs] = await Promise.all([
           getAllFromStore<ActivityRecord>(STORES.ACTIVITIES),
           getAllFromStore<ConsumptionRecord>(STORES.CONSUMPTIONS),
           getAllFromStore<LedgerTransaction>(STORES.TRANSACTIONS),
-          loadSetting<PointsEngineSettings>('engine_settings', DEFAULT_SETTINGS),
+          getAllSettingsEntries(),
           loadSetting<UserPreferences>('user_preferences', DEFAULT_PREFERENCES),
         ]);
 
-        // Migrate Settings if consumptionTypes or custom activity calculation fields are missing
+        const storedEngineRow = allSettingRows.find((r) => r.key === 'engine_settings');
+        const hasStoredEngineSettings = Boolean(storedEngineRow && storedEngineRow.value);
+        const loadedSettings: PointsEngineSettings = hasStoredEngineSettings
+          ? (storedEngineRow!.value as PointsEngineSettings)
+          : DEFAULT_SETTINGS;
+
+        // Migrate Settings if consumptionTypes or custom activity calculation fields are missing,
+        // while never overwriting intentionally empty restored configuration arrays.
         let settingsChanged = false;
-        let migratedSettings = { ...DEFAULT_SETTINGS, ...loadedSettings };
-        if (!migratedSettings.consumptionTypes || migratedSettings.consumptionTypes.length === 0) {
+        let migratedSettings: PointsEngineSettings = {
+          ...DEFAULT_SETTINGS,
+          ...loadedSettings,
+          intensityMultipliers: {
+            ...DEFAULT_SETTINGS.intensityMultipliers,
+            ...(loadedSettings?.intensityMultipliers || {}),
+          },
+          bonusRules: {
+            ...DEFAULT_SETTINGS.bonusRules,
+            ...(loadedSettings?.bonusRules || {}),
+          },
+        };
+        if (!hasStoredEngineSettings || !Array.isArray(migratedSettings.consumptionTypes)) {
           migratedSettings.consumptionTypes = DEFAULT_CONSUMPTION_TYPES;
+          settingsChanged = true;
+        }
+        if (!hasStoredEngineSettings || !Array.isArray(migratedSettings.activityTypes)) {
+          migratedSettings.activityTypes = DEFAULT_ACTIVITY_TYPES;
           settingsChanged = true;
         }
         // Ensure all activity types have calculationMethod
@@ -313,8 +344,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           };
         });
 
-        // Ensure default or migrated settings are persisted
-        if (!loadedSettings || !loadedSettings.activityTypes || loadedSettings.activityTypes.length === 0 || settingsChanged) {
+        // Persist default or migrated settings only if missing from storage or schema upgraded
+        if (!hasStoredEngineSettings || settingsChanged) {
           await saveSetting('engine_settings', migratedSettings);
         }
 
@@ -467,6 +498,10 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // CONFIG MANAGEMENT: Activity Types
   const addActivityType = async (config: Omit<ActivityTypeConfig, 'id'>): Promise<string> => {
+    const streakCheck = validateStreakConfig(config.streakConfig);
+    if (!streakCheck.valid) {
+      throw new Error(streakCheck.error || 'Invalid streak configuration.');
+    }
     const id = `act_type_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const newType: ActivityTypeConfig = { ...config, id };
     const updatedTypes = [...settings.activityTypes, newType];
@@ -477,7 +512,15 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const updateActivityType = async (id: string, updates: Partial<ActivityTypeConfig>) => {
-    const updatedTypes = settings.activityTypes.map((t) => (t.id === id ? { ...t, ...updates } : t));
+    const updatedTypes = settings.activityTypes.map((t) => {
+      if (t.id !== id) return t;
+      const merged = { ...t, ...updates };
+      const streakCheck = validateStreakConfig(merged.streakConfig);
+      if (!streakCheck.valid) {
+        throw new Error(streakCheck.error || 'Invalid streak configuration.');
+      }
+      return merged;
+    });
     const newSettings = { ...settings, activityTypes: updatedTypes };
     await updateSettings(newSettings);
     showToast('Activity type updated');
@@ -562,6 +605,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         notes: params.notes,
         settings,
         existingTransactions: transactions,
+        existingActivities: activities,
       });
 
       const effectiveRequestId = params.clientRequestId || `local_act_${activity.id}`;
@@ -620,9 +664,33 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const now = new Date().toISOString();
     let pointsEarned = oldAct.pointsEarned;
     let breakdown = '';
+    let streakFields: Pick<
+      ActivityRecord,
+      'streakDays' | 'streakMultiplierApplied' | 'streakTierLabel' | 'basePointsBeforeStreak'
+    > = {
+      streakDays: oldAct.streakDays,
+      streakMultiplierApplied: oldAct.streakMultiplierApplied,
+      streakTierLabel: oldAct.streakTierLabel,
+      basePointsBeforeStreak: oldAct.basePointsBeforeStreak,
+    };
+    let txStreakMetadata = transactions.find((t) => t.id === oldAct.transactionId)?.streakMetadata;
 
     // Only recalculate points if explicitly requested
     if (params.recalculatePoints) {
+      const reversedIds = new Set(
+        transactions.filter((t) => t.activityId && t.status === 'reversed').map((t) => t.activityId!)
+      );
+      const streakContext = config.streakConfig?.enabled
+        ? {
+            streakDays: computeActivityStreakForTimestamp({
+              activityTypeId: config.id,
+              timestamp: params.timestamp,
+              existingActivities: activities,
+              excludeActivityId: oldAct.id,
+              reversedActivityIds: reversedIds,
+            }).streakDays,
+          }
+        : undefined;
       const calc = calculateActivityPoints(
         config,
         {
@@ -630,10 +698,29 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           repetitions: params.repetitions,
           intensity: params.intensity,
         },
-        settings
+        settings,
+        streakContext
       );
       pointsEarned = calc.totalPoints;
       breakdown = calc.breakdown;
+      if (calc.streakDays !== undefined) {
+        streakFields = {
+          streakDays: calc.streakDays,
+          streakMultiplierApplied: calc.streakMultiplier,
+          streakTierLabel: calc.streakTierLabel,
+          basePointsBeforeStreak: calc.basePointsBeforeStreak,
+        };
+        txStreakMetadata = {
+          activityTypeId: config.id,
+          streakDays: calc.streakDays,
+          multiplier: calc.streakMultiplier,
+          basePoints: calc.basePointsBeforeStreak,
+          thresholdMinDays: calc.thresholdMinDays,
+        };
+      } else {
+        streakFields = {};
+        txStreakMetadata = undefined;
+      }
     }
 
     const updatedAct: ActivityRecord = {
@@ -647,6 +734,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       timestamp: params.timestamp,
       notes: params.notes,
       pointsEarned,
+      ...streakFields,
       updatedAt: now,
     };
 
@@ -660,6 +748,7 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         points: pointsEarned,
         description: `${config.name} (${params.durationMinutes ? `${params.durationMinutes}m` : `${params.repetitions} reps`})`,
         notes: breakdown || transactions[txIndex].notes,
+        streakMetadata: txStreakMetadata,
         updatedAt: now,
       };
     }
@@ -1103,6 +1192,21 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const config = settings.activityTypes.find((a) => a.id === act.typeId);
       if (!config) return { success: false, error: 'Activity type not found' };
 
+      const reversedIds = new Set(
+        transactions.filter((t) => t.activityId && t.status === 'reversed').map((t) => t.activityId!)
+      );
+      const streakContext = config.streakConfig?.enabled
+        ? {
+            streakDays: computeActivityStreakForTimestamp({
+              activityTypeId: config.id,
+              timestamp: act.timestamp,
+              existingActivities: activities,
+              excludeActivityId: act.id,
+              reversedActivityIds: reversedIds,
+            }).streakDays,
+          }
+        : undefined;
+
       const calc = calculateActivityPoints(
         config,
         {
@@ -1110,7 +1214,8 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           repetitions: act.repetitions,
           intensity: act.intensity,
         },
-        settings
+        settings,
+        streakContext
       );
 
       await editTransaction(txId, {
@@ -1139,6 +1244,14 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // SETTINGS & PERSISTENCE
   const updateSettings = async (newSettings: PointsEngineSettings) => {
+    for (const actType of newSettings.activityTypes || []) {
+      const streakCheck = validateStreakConfig(actType.streakConfig);
+      if (!streakCheck.valid) {
+        throw new Error(
+          `Invalid streak configuration for "${actType.name || actType.id}": ${streakCheck.error}`
+        );
+      }
+    }
     setSettings(newSettings);
     await saveSetting('engine_settings', newSettings);
   };
@@ -1172,32 +1285,47 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // BACKUP & RESTORE
   const exportBackupJSON = (): string => {
-    const payload: AppBackupData = {
-      schemaVersion: 2,
-      exportedAt: new Date().toISOString(),
-      appName: 'Nasha Ledger',
+    const payload = buildCompleteBackupPayload({
       activities,
       consumptions,
       transactions,
+      idempotencyReceipts: [],
       settings,
       preferences,
-    };
+    });
     return JSON.stringify(payload, null, 2);
   };
 
   const exportFullBackupJSON = async (): Promise<string> => {
-    const idempotencyReceipts = await getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS);
-    const payload: AppBackupData = {
-      schemaVersion: 2,
-      exportedAt: new Date().toISOString(),
-      appName: 'Nasha Ledger',
-      activities,
-      consumptions,
-      transactions,
+    const [
+      idempotencyReceipts,
+      storeActivities,
+      storeConsumptions,
+      storeTransactions,
+      settingsStoreRecords,
+    ] = await Promise.all([
+      getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS),
+      getAllFromStore<ActivityRecord>(STORES.ACTIVITIES),
+      getAllFromStore<ConsumptionRecord>(STORES.CONSUMPTIONS),
+      getAllFromStore<LedgerTransaction>(STORES.TRANSACTIONS),
+      getAllSettingsEntries(),
+    ]);
+
+    const payload = buildCompleteBackupPayload({
+      activities: storeActivities.length > 0 || activities.length === 0 ? storeActivities : activities,
+      consumptions: storeConsumptions.length > 0 || consumptions.length === 0 ? storeConsumptions : consumptions,
+      transactions: storeTransactions.length > 0 || transactions.length === 0 ? storeTransactions : transactions,
+      idempotencyReceipts,
       settings,
       preferences,
-      idempotencyReceipts,
-    };
+      settingsStoreRecords,
+    });
+
+    const validation = validateBackupPayloadBeforeExport(payload);
+    if (!validation.valid) {
+      throw new Error(validation.error || 'Failed to construct complete backup payload.');
+    }
+
     return JSON.stringify(payload, null, 2);
   };
 
@@ -1206,136 +1334,75 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     mode: 'merge' | 'replace'
   ): Promise<{ success: boolean; message: string }> => {
     try {
-      const parsed: AppBackupData = JSON.parse(rawJson);
-      if (!parsed || parsed.appName !== 'Nasha Ledger') {
-        return { success: false, message: 'Invalid backup file: Unrecognized application format.' };
+      const [
+        currentActs,
+        currentCons,
+        currentTxs,
+        currentReceipts,
+        currentSettingsRecords,
+      ] = await Promise.all([
+        getAllFromStore<ActivityRecord>(STORES.ACTIVITIES),
+        getAllFromStore<ConsumptionRecord>(STORES.CONSUMPTIONS),
+        getAllFromStore<LedgerTransaction>(STORES.TRANSACTIONS),
+        getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS),
+        getAllSettingsEntries(),
+      ]);
+
+      const prepared = prepareRestorePlan({
+        rawJson,
+        mode,
+        currentActivities: currentActs.length > 0 || activities.length === 0 ? currentActs : activities,
+        currentConsumptions: currentCons.length > 0 || consumptions.length === 0 ? currentCons : consumptions,
+        currentTransactions: currentTxs.length > 0 || transactions.length === 0 ? currentTxs : transactions,
+        currentReceipts,
+        currentSettings: settings,
+        currentPreferences: preferences,
+        currentSettingsRecords,
+      });
+
+      if (prepared.success === false) {
+        return { success: false, message: prepared.error };
       }
 
-      if (
-        !Array.isArray(parsed.activities) ||
-        !Array.isArray(parsed.transactions) ||
-        !Array.isArray(parsed.consumptions)
-      ) {
-        return { success: false, message: 'Invalid backup file: Missing required record collections.' };
-      }
+      const { plan } = prepared;
 
-      // Safe migration for imported data
-      const importedActs = parsed.activities.map((a) => ({
-        ...a,
-        calculationMethod: a.calculationMethod || 'duration',
-      }));
+      // Single multi-store atomic write with snapshot rollback protection
+      await executeAtomicBackupRestore({
+        activities: plan.activities,
+        consumptions: plan.consumptions,
+        transactions: plan.transactions,
+        idempotencyReceipts: plan.idempotencyReceipts,
+        settingsRecords: plan.settingsRecords,
+      });
 
-      const importedCons = parsed.consumptions.map((c) => ({
-        ...c,
-        typeId: c.typeId || (c.category === 'cigarette' ? 'cigarette' : 'alcohol'),
-        typeName: c.typeName || (c.category === 'cigarette' ? 'Cigarettes' : 'Alcoholic Drink'),
-        unitName: c.unitName || (c.category === 'cigarette' ? 'cigarette' : 'drink'),
-        pointsCharged: c.pointsCharged !== undefined ? c.pointsCharged : 0,
-        transactionId: c.transactionId || `tx_imp_${c.id}`,
-      }));
-
-      const importedReceipts = Array.isArray(parsed.idempotencyReceipts)
-        ? parsed.idempotencyReceipts
-        : [];
-
-      if (mode === 'replace') {
-        const restoredSettings: PointsEngineSettings | undefined = parsed.settings
-          ? {
-              ...DEFAULT_SETTINGS,
-              ...parsed.settings,
-              intensityMultipliers: {
-                ...DEFAULT_SETTINGS.intensityMultipliers,
-                ...(parsed.settings.intensityMultipliers || {}),
-              },
-              bonusRules: {
-                ...DEFAULT_SETTINGS.bonusRules,
-                ...(parsed.settings.bonusRules || {}),
-              },
-              activityTypes: Array.isArray(parsed.settings.activityTypes)
-                ? parsed.settings.activityTypes
-                : DEFAULT_SETTINGS.activityTypes,
-              consumptionTypes: Array.isArray(parsed.settings.consumptionTypes)
-                ? parsed.settings.consumptionTypes
-                : DEFAULT_SETTINGS.consumptionTypes,
-            }
-          : undefined;
-
-        const restoredPrefs: UserPreferences | undefined = parsed.preferences
-          ? { ...DEFAULT_PREFERENCES, ...parsed.preferences }
-          : undefined;
-
-        await clearAllStores();
-        await Promise.all([
-          bulkPutIntoStore(STORES.ACTIVITIES, importedActs),
-          bulkPutIntoStore(STORES.CONSUMPTIONS, importedCons),
-          bulkPutIntoStore(STORES.TRANSACTIONS, parsed.transactions),
-          ...(importedReceipts.length > 0
-            ? [bulkPutIntoStore(STORES.IDEMPOTENCY_RECEIPTS, importedReceipts)]
-            : []),
-        ]);
-        if (restoredSettings) await saveSetting('engine_settings', restoredSettings);
-        if (restoredPrefs) await saveSetting('user_preferences', restoredPrefs);
-
+      // Restore UI localStorage hints cleanly
+      try {
         if (
-          restoredPrefs?.hasCompletedOnboarding ||
-          importedActs.length > 0 ||
-          importedCons.length > 0 ||
-          parsed.transactions.length > 0
+          plan.preferences.hasCompletedOnboarding ||
+          plan.uiState?.welcomeCompleted ||
+          plan.activities.length > 0 ||
+          plan.consumptions.length > 0 ||
+          plan.transactions.length > 0
         ) {
-          try {
-            localStorage.setItem('sankalpa_welcome_completed', 'true');
-          } catch {
-            // ignore
-          }
+          localStorage.setItem('sankalpa_welcome_completed', 'true');
         }
-
-        setActivities(sortByTimestampDesc(importedActs));
-        setConsumptions(sortByTimestampDesc(importedCons));
-        setTransactions(sortByTimestampDesc(parsed.transactions));
-        if (restoredSettings) setSettings(restoredSettings);
-        if (restoredPrefs) setPreferences(restoredPrefs);
-
-        return {
-          success: true,
-          message: `Cleanly restored ${importedActs.length} activities, ${importedCons.length} consumptions, and ${parsed.transactions.length} transactions.`,
-        };
-      } else {
-        // Merge mode: Query current stores directly and add missing records without modifying existing records
-        const [existingActs, existingCons, existingTxs, existingReceipts] = await Promise.all([
-          getAllFromStore<ActivityRecord>(STORES.ACTIVITIES),
-          getAllFromStore<ConsumptionRecord>(STORES.CONSUMPTIONS),
-          getAllFromStore<LedgerTransaction>(STORES.TRANSACTIONS),
-          getAllFromStore<IdempotencyReceipt>(STORES.IDEMPOTENCY_RECEIPTS),
-        ]);
-
-        const existingActIds = new Set(existingActs.map((a) => a.id));
-        const newActivities = importedActs.filter((a) => !existingActIds.has(a.id));
-
-        const existingConIds = new Set(existingCons.map((c) => c.id));
-        const newConsumptions = importedCons.filter((c) => !existingConIds.has(c.id));
-
-        const existingTxIds = new Set(existingTxs.map((t) => t.id));
-        const newTransactions = parsed.transactions.filter((t) => !existingTxIds.has(t.id));
-
-        const existingReceiptIds = new Set(existingReceipts.map((r) => r.clientRequestId));
-        const newReceipts = importedReceipts.filter((r) => !existingReceiptIds.has(r.clientRequestId));
-
-        await Promise.all([
-          ...(newActivities.length > 0 ? [bulkPutIntoStore(STORES.ACTIVITIES, newActivities)] : []),
-          ...(newConsumptions.length > 0 ? [bulkPutIntoStore(STORES.CONSUMPTIONS, newConsumptions)] : []),
-          ...(newTransactions.length > 0 ? [bulkPutIntoStore(STORES.TRANSACTIONS, newTransactions)] : []),
-          ...(newReceipts.length > 0 ? [bulkPutIntoStore(STORES.IDEMPOTENCY_RECEIPTS, newReceipts)] : []),
-        ]);
-
-        setActivities(sortByTimestampDesc([...existingActs, ...newActivities]));
-        setConsumptions(sortByTimestampDesc([...existingCons, ...newConsumptions]));
-        setTransactions(sortByTimestampDesc([...existingTxs, ...newTransactions]));
-
-        return {
-          success: true,
-          message: `Safely merged ${newActivities.length} activities, ${newConsumptions.length} consumptions, and ${newTransactions.length} transactions. Skipped duplicates.`,
-        };
+        if (plan.uiState?.altarSection) {
+          localStorage.setItem('sankalpa_altar_section', plan.uiState.altarSection);
+        }
+      } catch {
+        // ignore localStorage restrictions
       }
+
+      setActivities(plan.activities);
+      setConsumptions(plan.consumptions);
+      setTransactions(plan.transactions);
+      setSettings(plan.settings);
+      setPreferences(plan.preferences);
+
+      return {
+        success: true,
+        message: plan.summaryMessage,
+      };
     } catch (e: any) {
       return { success: false, message: `Import error: ${e.message || 'Corrupt JSON data'}` };
     }

@@ -161,4 +161,32 @@ class WatchSyncAndConfigTest {
         assertEquals(105.0, syncedEntry.displayKarma(), 0.001)
         assertEquals("1.5", syncedEntry.formattedQuantity())
     }
+
+    @Test
+    fun estimateKarmaUpdatesAcrossAllIntensitiesAndFixedItems() {
+        val cfg = WatchConfig.defaultFallback()
+        val running = cfg.findItem(isPunya = true, typeId = "running")
+        assertNotNull(running)
+        assertTrue(running!!.hasIntensityMultiplier)
+
+        val lowEst = WatchKarmaEstimator.estimateKarma(running, 30.0, cfg, "low")
+        val medEst = WatchKarmaEstimator.estimateKarma(running, 30.0, cfg, "moderate")
+        val highEst = WatchKarmaEstimator.estimateKarma(running, 30.0, cfg, "high")
+        val vigEst = WatchKarmaEstimator.estimateKarma(running, 30.0, cfg, "vigorous")
+
+        assertTrue(lowEst < medEst)
+        assertTrue(medEst < highEst)
+        assertTrue(highEst < vigEst)
+
+        val meditation = cfg.findItem(isPunya = true, typeId = "meditation")
+        assertNotNull(meditation)
+        assertTrue(meditation!!.isFixedMethod())
+        assertEquals(meditation.fixedPoints, WatchKarmaEstimator.estimateKarma(meditation, 1.0, cfg, null), 0.001)
+
+        val coldPlunge = cfg.findItem(isPunya = true, typeId = "coldplunge")
+        assertNotNull(coldPlunge)
+        assertTrue(coldPlunge!!.isFixedMethod())
+        assertEquals(coldPlunge.fixedPoints, WatchKarmaEstimator.estimateKarma(coldPlunge, 1.0, cfg, null), 0.001)
+    }
 }
+

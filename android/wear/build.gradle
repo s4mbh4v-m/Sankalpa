@@ -2,6 +2,13 @@ apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.android'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
+def sankalpaKeystoreFilePath = System.getenv("SANKALPA_KEYSTORE_FILE") ?: project.findProperty("SANKALPA_KEYSTORE_FILE")
+def sankalpaKeystorePassword = System.getenv("SANKALPA_KEYSTORE_PASSWORD") ?: project.findProperty("SANKALPA_KEYSTORE_PASSWORD")
+def sankalpaKeyAlias = System.getenv("SANKALPA_KEY_ALIAS") ?: project.findProperty("SANKALPA_KEY_ALIAS")
+def sankalpaKeyPassword = System.getenv("SANKALPA_KEY_PASSWORD") ?: project.findProperty("SANKALPA_KEY_PASSWORD")
+def requirePersistentSigning = "true".equalsIgnoreCase(System.getenv("SANKALPA_REQUIRE_PERSISTENT_SIGNING") ?: "") ||
+    "true".equalsIgnoreCase(System.getenv("CI") ?: "")
+
 android {
     namespace = "com.sankalpa.personal.wear"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -15,8 +22,36 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (sankalpaKeystoreFilePath) {
+            def ksFile = file(sankalpaKeystoreFilePath)
+            if (!ksFile.exists()) {
+                throw new GradleException("Configured SANKALPA_KEYSTORE_FILE does not exist: ${ksFile.absolutePath}")
+            }
+            if (!sankalpaKeystorePassword || !sankalpaKeyAlias || !sankalpaKeyPassword) {
+                throw new GradleException("Incomplete persistent signing credentials: SANKALPA_KEYSTORE_PASSWORD, SANKALPA_KEY_ALIAS, and SANKALPA_KEY_PASSWORD are required.")
+            }
+            sankalpaPersistent {
+                storeFile ksFile
+                storePassword sankalpaKeystorePassword.toString()
+                keyAlias sankalpaKeyAlias.toString()
+                keyPassword sankalpaKeyPassword.toString()
+            }
+        } else if (requirePersistentSigning) {
+            throw new GradleException("Persistent signing keystore is required in CI (SANKALPA_KEYSTORE_FILE missing). Refusing to fall back to ephemeral debug signing.")
+        }
+    }
+
     buildTypes {
+        debug {
+            if (signingConfigs.findByName('sankalpaPersistent') != null) {
+                signingConfig signingConfigs.sankalpaPersistent
+            }
+        }
         release {
+            if (signingConfigs.findByName('sankalpaPersistent') != null) {
+                signingConfig signingConfigs.sankalpaPersistent
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

@@ -221,6 +221,105 @@ async function runWatchProtocolTestSuite() {
     assert(allTxs.length === 2, 'DB still contains exactly 2 transactions (no duplicate inserted)');
   }
 
+  // -------------------------------------------------------------------------
+  // Test 6: Offline Delayed Sync Preserves Original Watch Timestamp & RecordId
+  // -------------------------------------------------------------------------
+  console.log('\n[Test 6: Offline Delayed Sync Timestamp & RecordId Preservation]');
+  {
+    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+    const watchRecordId = 'act_watch_offline_001';
+    const offlineClientRequestId = 'watch-offline-req-001';
+
+    const offlineEnvelope: WatchRequestEnvelope = {
+      protocolVersion: 1,
+      messagePath: '/sankalpa/create_entry',
+      clientRequestId: offlineClientRequestId,
+      payload: {
+        recordId: watchRecordId,
+        category: 'punya',
+        typeId: 'act-meditation',
+        durationMinutes: 45, // Arbitrary quantity (not limited to 15-min intervalStep)
+        timestamp: threeDaysAgo,
+      },
+    };
+
+    const res = await watchBridgeService.handleIncomingMessage('galaxy_watch_8', '/sankalpa/create_entry', JSON.stringify(offlineEnvelope));
+    assert(res.status === 'success', 'Offline delayed watch entry succeeds');
+    const payload = res.payload as WatchEntrySuccessPayload;
+    assert(payload.recordId === watchRecordId, 'Preserves watch-generated recordId');
+    assert(payload.pointsAwarded === 85, 'Awards 85 Karma (45/15*25=75 + 10 bonus)');
+
+    const allActs = await getAllFromStore<any>(STORES.ACTIVITIES);
+    const syncedAct = allActs.find((a) => a.id === watchRecordId);
+    assert(Boolean(syncedAct), 'Saved ActivityRecord uses exact watch recordId');
+    assert(syncedAct?.timestamp === threeDaysAgo, 'Preserves exact 3-day-old watch recording timestamp');
+  }
+
+  // -------------------------------------------------------------------------
+  // Test 7: Decimal & Arbitrary Papa Quantity Sync Without Duplication
+  // -------------------------------------------------------------------------
+  console.log('\n[Test 7: Decimal Papa Quantity & Repeated Sync Idempotency]');
+  {
+    watchBridgeService.updateSettings({
+      ...DEFAULT_SETTINGS,
+      activityTypes: customActivities,
+      consumptionTypes: [
+        {
+          id: 'con-cig-dec',
+          name: 'Cigarettes',
+          description: 'Smoked',
+          iconName: 'Cigarette',
+          category: 'smoking',
+          chargingMethod: 'per_unit',
+          unitName: 'cigarette',
+          pointsPerUnit: 10,
+          allowDecimals: true,
+          enabled: true,
+        },
+      ],
+    });
+
+    const cid = 'watch-dec-req-002';
+    const req: WatchRequestEnvelope = {
+      protocolVersion: 1,
+      messagePath: '/sankalpa/create_entry',
+      clientRequestId: cid,
+      payload: {
+        recordId: 'cns_watch_dec_002',
+        category: 'papa',
+        typeId: 'con-cig-dec',
+        quantity: 1.5,
+        timestamp: '2026-01-10T08:15:00.000Z',
+      },
+    };
+
+    const first = await watchBridgeService.handleIncomingMessage('galaxy_watch_8', '/sankalpa/create_entry', JSON.stringify(req));
+    const second = await watchBridgeService.handleIncomingMessage('galaxy_watch_8', '/sankalpa/create_entry', JSON.stringify(req));
+    assert(first.status === 'success', 'Decimal Papa quantity sync succeeds');
+    assert((first.payload as WatchEntrySuccessPayload).pointsAwarded === -15, '1.5 * 10 = -15 Karma');
+    assert((second.payload as WatchEntrySuccessPayload).isDuplicate === true, 'Re-sync detects duplicate idempotently');
+
+    const consumptions = await getAllFromStore<any>(STORES.CONSUMPTIONS);
+    const matching = consumptions.filter((c) => c.id === 'cns_watch_dec_002');
+    assert(matching.length === 1, 'Exactly one ConsumptionRecord stored after duplicate sync');
+    assert(matching[0]?.timestamp === '2026-01-10T08:15:00.000Z', 'Exact offline timestamp preserved on ConsumptionRecord');
+  }
+
+  // -------------------------------------------------------------------------
+  // Test 8: Config Snapshot Payload Export
+  // -------------------------------------------------------------------------
+  console.log('\n[Test 8: Build Watch Config Snapshot Payload]');
+  {
+    const cfgPayload = watchBridgeService.buildWatchConfigPayload({
+      ...DEFAULT_SETTINGS,
+      activityTypes: customActivities,
+      consumptionTypes: customConsumptions,
+    });
+    assert(cfgPayload.punyaTypes.length === 1 && cfgPayload.punyaTypes[0].id === 'act-meditation', 'Exports enabled Punya configs only');
+    assert(cfgPayload.papaTypes.length === 1 && cfgPayload.papaTypes[0].id === 'con-sugar', 'Exports enabled Papa configs only');
+    assert(Boolean(cfgPayload.bonusRules) && Boolean(cfgPayload.intensityMultipliers), 'Includes scoring metadata for watch preview');
+  }
+
   console.log('\n======================================================');
   console.log(`Phase 3 Test Results: ${passed} passed, ${failed} failed.`);
   console.log('======================================================\n');

@@ -1,46 +1,76 @@
 package com.sankalpa.personal.wear.presentation.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.*
+import com.sankalpa.personal.wear.data.ConnectionState
 import com.sankalpa.personal.wear.data.WatchDiagnostics
+import com.sankalpa.personal.wear.data.WatchSyncLog
 import com.sankalpa.personal.wear.presentation.theme.*
+import kotlinx.coroutines.launch
 
 @Composable
 fun DiagnosticScreen(
     diagnostics: WatchDiagnostics,
+    connectionState: ConnectionState,
+    configVersion: String,
+    syncLogs: List<WatchSyncLog>,
     onRefresh: () -> Unit,
     onBack: () -> Unit
 ) {
     val listState = rememberScalingLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
 
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
-            .background(BackgroundDark)
+            .background(BackgroundDark),
+        positionIndicator = {
+            PositionIndicator(scalingLazyListState = listState)
+        }
     ) {
         ScalingLazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .onRotaryScrollEvent { event ->
+                    coroutineScope.launch {
+                        listState.scrollBy(event.verticalScrollPixels)
+                    }
+                    true
+                }
+                .focusRequester(focusRequester)
+                .focusable()
                 .padding(horizontal = 10.dp),
             state = listState,
+            contentPadding = PaddingValues(top = 20.dp, bottom = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Header
             item {
                 Text(
                     text = "DIAGNOSTICS",
@@ -51,16 +81,28 @@ fun DiagnosticScreen(
                 )
             }
 
-            // Package / App ID
+            item {
+                val connLabel = when (connectionState) {
+                    ConnectionState.READY -> "READY (Phone UI Open)"
+                    ConnectionState.PHONE_BACKGROUND_READY -> "BACKGROUND READY (UI Closed)"
+                    ConnectionState.CHECKING -> "CHECKING..."
+                    ConnectionState.DISCONNECTED -> "OFFLINE (Watch Local Active)"
+                }
+                DiagCard(
+                    title = "Sync Connection",
+                    value = "$connLabel\nPending Queue: ${diagnostics.pendingWatchCount}\nLast Sync: ${diagnostics.lastSyncAt ?: "Never"}",
+                    isGood = connectionState != ConnectionState.DISCONNECTED
+                )
+            }
+
             item {
                 DiagCard(
-                    title = "App ID",
-                    value = diagnostics.currentAppId,
+                    title = "Config Cache",
+                    value = "Version: $configVersion\nApp ID: ${diagnostics.currentAppId}",
                     isGood = true
                 )
             }
 
-            // Play Services Status
             item {
                 DiagCard(
                     title = "Play Services",
@@ -69,7 +111,6 @@ fun DiagnosticScreen(
                 )
             }
 
-            // Target Node & Discovery Method
             item {
                 val hasTarget = diagnostics.targetNodeId != null
                 DiagCard(
@@ -83,7 +124,6 @@ fun DiagnosticScreen(
                 )
             }
 
-            // Capability
             item {
                 DiagCard(
                     title = "Capability: phone_service",
@@ -96,30 +136,13 @@ fun DiagnosticScreen(
                 )
             }
 
-            // Connected Nodes Count & List
-            item {
-                val count = diagnostics.connectedNodes.size
-                DiagCard(
-                    title = "Connected Nodes ($count)",
-                    value = if (count == 0) {
-                        "0 nodes (Bluetooth disconnected?)"
-                    } else {
-                        diagnostics.connectedNodes.joinToString("\n") { n ->
-                            "• ${n.displayName} (nearby: ${n.isNearby})"
-                        }
-                    },
-                    isGood = count > 0
-                )
-            }
-
-            // Ping Result
             item {
                 val pingText = if (!diagnostics.lastPingSent) {
                     "Not Sent"
                 } else if (diagnostics.lastPingSuccess) {
-                    "PONG OK (${diagnostics.lastPingLatencyMs}ms)"
+                    "PONG OK (${diagnostics.lastPingLatencyMs}ms)\nPhone UI Open: ${diagnostics.phoneAppForeground}"
                 } else {
-                    "FAILED / TIMEOUT"
+                    "OFFLINE / TIMEOUT"
                 }
                 DiagCard(
                     title = "Phone Ping",
@@ -128,18 +151,29 @@ fun DiagnosticScreen(
                 )
             }
 
-            // Error Detail (if any)
             if (diagnostics.lastErrorMessage != null || diagnostics.lastErrorDetail != null) {
                 item {
                     DiagCard(
-                        title = "Last Error",
+                        title = "Link Status",
                         value = "${diagnostics.lastErrorMessage ?: ""}\n${diagnostics.lastErrorDetail ?: ""}".trim(),
                         isGood = false
                     )
                 }
             }
 
-            // Actions
+            if (syncLogs.isNotEmpty()) {
+                item {
+                    DiagCard(
+                        title = "Recent Sync Log",
+                        value = syncLogs.take(5).joinToString("\n") { log ->
+                            val t = log.timestamp.substringAfter("T").take(5)
+                            "[$t ${log.level}] ${log.message}"
+                        },
+                        isGood = true
+                    )
+                }
+            }
+
             item {
                 Row(
                     modifier = Modifier.padding(top = 8.dp, bottom = 16.dp),
@@ -152,14 +186,22 @@ fun DiagnosticScreen(
                             contentColor = BackgroundDark
                         )
                     ) {
-                        Icon(imageVector = Icons.Default.Refresh, contentDescription = "Refresh", modifier = Modifier.size(16.dp))
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Refresh",
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
 
                     CompactButton(
                         onClick = onBack,
                         colors = ButtonDefaults.secondaryButtonColors()
                     ) {
-                        Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Back", modifier = Modifier.size(16.dp))
+                        Icon(
+                            imageVector = Icons.Default.ArrowBack,
+                            contentDescription = "Back",
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
                 }
             }

@@ -1,10 +1,13 @@
 package com.sankalpa.personal.wear.data
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.DataClient
+import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Wearable
@@ -13,15 +16,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
 class WearDataLayerClient(private val context: Context) {
     private val TAG = "WearDataLayerClient"
-    private val messageClient: MessageClient = Wearable.getMessageClient(context)
-    private val nodeClient = Wearable.getNodeClient(context)
-    private val capabilityClient: CapabilityClient = Wearable.getCapabilityClient(context)
+    private val appContext = context.applicationContext
+    private val messageClient: MessageClient = Wearable.getMessageClient(appContext)
+    private val nodeClient = Wearable.getNodeClient(appContext)
+    private val capabilityClient: CapabilityClient = Wearable.getCapabilityClient(appContext)
+    private val dataClient: DataClient = Wearable.getDataClient(appContext)
 
     companion object {
         const val PHONE_CAPABILITY = "sankalpa_phone_service"
@@ -49,7 +55,7 @@ class WearDataLayerClient(private val context: Context) {
         }
     }
 
-    // Live diagnostics state
+    @Volatile
     var currentDiagnostics = WatchDiagnostics()
         private set
 
@@ -76,20 +82,12 @@ class WearDataLayerClient(private val context: Context) {
         }
     }
 
-    /**
-     * Resolves the primary connected phone node using CapabilityClient first,
-     * falling back to NodeClient.connectedNodes.
-     */
     suspend fun getConnectedPhoneNode(): String? = withContext(Dispatchers.IO) {
         val (nodeId, _) = resolveTargetNode()
         nodeId
     }
 
-    /**
-     * Internal resolver returning (NodeId?, DiscoveryMethod).
-     */
     private suspend fun resolveTargetNode(): Pair<String?, String> {
-        // 1. Check capabilityClient for the authoritative phone service
         try {
             val capabilityInfo = capabilityClient.getCapability(
                 PHONE_CAPABILITY,
@@ -107,7 +105,6 @@ class WearDataLayerClient(private val context: Context) {
             Log.w(TAG, "Capability query for '$PHONE_CAPABILITY' failed: ${e.message}")
         }
 
-        // 2. Fall back to connectedNodes
         return try {
             val nodes = nodeClient.connectedNodes.await()
             val primary = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
@@ -115,27 +112,22 @@ class WearDataLayerClient(private val context: Context) {
                 Log.i(TAG, "Resolved phone node via connectedNodes fallback: ${primary.displayName} (${primary.id})")
                 Pair(primary.id, "CONNECTED_NODES")
             } else {
-                Log.w(TAG, "No connected nodes returned by nodeClient")
                 Pair(null, "NONE")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error querying connected nodes", e)
-            Pair(null, "ERROR: " + e.message)
+            Pair(null, "ERROR: ${e.message}")
         }
     }
 
-    /**
-     * Runs full diagnostics across Play Services, connected nodes, capabilities, and ping.
-     */
     suspend fun runDiagnostics(): WatchDiagnostics = withContext(Dispatchers.IO) {
-        val startTime = System.currentTimeMillis()
         var playStatus = "SUCCESS"
         var playStatusCode = ConnectionResult.SUCCESS
         var playAvailable = true
 
         try {
             val gApi = GoogleApiAvailability.getInstance()
-            playStatusCode = gApi.isGooglePlayServicesAvailable(context)
+            playStatusCode = gApi.isGooglePlayServicesAvailable(appContext)
             playAvailable = (playStatusCode == ConnectionResult.SUCCESS)
             playStatus = when (playStatusCode) {
                 ConnectionResult.SUCCESS -> "SUCCESS (0)"
@@ -151,7 +143,6 @@ class WearDataLayerClient(private val context: Context) {
             playStatus = "EXCEPTION: ${e.message}"
         }
 
-        // Query connected nodes
         val connectedList = mutableListOf<NodeInfo>()
         try {
             val nodes = nodeClient.connectedNodes.await()
@@ -162,7 +153,6 @@ class WearDataLayerClient(private val context: Context) {
             Log.e(TAG, "Error fetching connectedNodes in diagnostics", e)
         }
 
-        // Query capability
         var capFound = false
         val capNodeIds = mutableListOf<String>()
         try {
@@ -178,10 +168,10 @@ class WearDataLayerClient(private val context: Context) {
         val (targetId, discoveryMethod) = resolveTargetNode()
         val targetName = connectedList.firstOrNull { it.id == targetId }?.displayName
 
-        // Run ping if target found
         var pingSent = false
         var pingSuccess = false
         var pingLatency: Long = -1
+        var phoneAppForeground = false
         var errorMsg: String? = null
         var errorDetail: String? = null
 
@@ -204,6 +194,8 @@ class WearDataLayerClient(private val context: Context) {
                     val status = root.optString("status")
                     if (status == "success") {
                         pingSuccess = true
+                        val p = root.optJSONObject("payload")
+                        phoneAppForeground = p?.optBoolean("appForeground", false) ?: false
                     } else {
                         val errObj = root.optJSONObject("error")
                         val code = errObj?.optString("code") ?: "UNKNOWN"
@@ -217,14 +209,14 @@ class WearDataLayerClient(private val context: Context) {
                 }
             } else {
                 errorMsg = "Ping timed out"
-                errorDetail = "No response from node '$targetName' after 4000ms. Is SANKALPA open on phone?"
+                errorDetail = "Phone node '$targetName' did not respond within 4s."
             }
         } else {
-            errorMsg = "No phone node found"
+            errorMsg = "Phone unreachable"
             errorDetail = if (connectedList.isEmpty()) {
-                "0 Bluetooth nodes connected. Verify Galaxy Wearable app shows watch connected."
+                "Bluetooth/Wearable link inactive. Watch entries stay safe locally."
             } else {
-                "Connected nodes exist (${connectedList.size}) but none matched phone criteria."
+                "Connected nodes exist (${connectedList.size}) but phone service did not respond."
             }
         }
 
@@ -241,45 +233,36 @@ class WearDataLayerClient(private val context: Context) {
             lastPingSent = pingSent,
             lastPingSuccess = pingSuccess,
             lastPingLatencyMs = pingLatency,
+            phoneAppForeground = phoneAppForeground,
             lastErrorMessage = errorMsg,
             lastErrorDetail = errorDetail,
             timestamp = System.currentTimeMillis(),
-            currentAppId = context.packageName
+            currentAppId = appContext.packageName
         )
 
         currentDiagnostics = diag
         diag
     }
 
-    /**
-     * Live connection check distinguishing:
-     * - DISCONNECTED: No Bluetooth/network connected node or API unreachable
-     * - PHONE_INACTIVE: Phone connected, but SANKALPA app is not active in foreground
-     * - READY: Phone connected and SANKALPA is active
-     */
     suspend fun checkConnectionStatus(): ConnectionState = withContext(Dispatchers.IO) {
         val diag = runDiagnostics()
 
-        if (diag.targetNodeId == null) {
+        if (diag.targetNodeId == null || !diag.lastPingSuccess) {
             return@withContext ConnectionState.DISCONNECTED
         }
 
-        if (diag.lastPingSuccess) {
-            return@withContext ConnectionState.READY
+        if (diag.phoneAppForeground) {
+            ConnectionState.READY
+        } else {
+            ConnectionState.PHONE_BACKGROUND_READY
         }
-
-        if (diag.lastErrorMessage?.contains("PHONE_APP_NOT_ACTIVE") == true ||
-            diag.lastErrorDetail?.contains("not open") == true) {
-            return@withContext ConnectionState.PHONE_INACTIVE
-        }
-
-        ConnectionState.DISCONNECTED
     }
 
     /**
-     * Fetches enabled types and configuration from phone.
+     * Fetches the latest WatchConfig and raw payload JSON from the phone via MessageClient.
+     * Works both when phone UI is open and when phone is backgrounded/closed (served from SQLite).
      */
-    suspend fun fetchConfigs(): WatchConfig? = withContext(Dispatchers.IO) {
+    suspend fun fetchConfigsRaw(): Pair<WatchConfig, String>? = withContext(Dispatchers.IO) {
         val nodeId = getConnectedPhoneNode() ?: return@withContext null
         val requestId = "cfg_" + System.currentTimeMillis()
 
@@ -292,7 +275,13 @@ class WearDataLayerClient(private val context: Context) {
         val responseJson = sendAndWaitForResponse(nodeId, "/sankalpa/get_configs", requestId, req.toString(), timeoutMs = 6000)
         if (responseJson != null) {
             try {
-                return@withContext WatchConfig.fromJson(responseJson)
+                val root = JSONObject(responseJson)
+                if (root.optString("status") == "success") {
+                    val payloadObj = root.optJSONObject("payload") ?: return@withContext null
+                    val payloadJson = payloadObj.toString()
+                    val cfg = WatchConfig.fromJson(payloadJson, isFallback = false)
+                    return@withContext Pair(cfg, payloadJson)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to parse config response", e)
             }
@@ -300,16 +289,62 @@ class WearDataLayerClient(private val context: Context) {
         null
     }
 
+    suspend fun fetchConfigs(): WatchConfig? = fetchConfigsRaw()?.first
+
     /**
-     * Submits an entry to the phone using the authoritative protocol.
-     * Retries preserve the exact same clientRequestId.
+     * Reads cached config pushed by the phone to Wearable DataClient (/sankalpa/config).
      */
-    suspend fun submitEntry(
-        clientRequestId: String,
-        item: WatchTypeItem,
-        value: Int,
-        configVersion: String
-    ): SubmissionResult = withContext(Dispatchers.IO) {
+    suspend fun pullConfigFromDataClient(): Pair<WatchConfig, String>? = withContext(Dispatchers.IO) {
+        try {
+            val buffer = dataClient.getDataItems(Uri.parse("wear://*/sankalpa/config")).await()
+            try {
+                for (i in 0 until buffer.count) {
+                    val item = buffer[i]
+                    val dataMap = DataMapItem.fromDataItem(item).dataMap
+                    val configJson = dataMap.getString("configJson")
+                    if (!configJson.isNullOrEmpty()) {
+                        val cfg = WatchConfig.fromJson(configJson, isFallback = false)
+                        return@withContext Pair(cfg, configJson)
+                    }
+                }
+            } finally {
+                buffer.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "pullConfigFromDataClient failed: ${e.message}")
+        }
+        null
+    }
+
+    /**
+     * Reads latest ledger commit receipts & phone deletion tombstones via DataClient (/sankalpa/ledger_ack).
+     */
+    suspend fun pullLedgerAckFromDataClient(): JSONObject? = withContext(Dispatchers.IO) {
+        try {
+            val buffer = dataClient.getDataItems(Uri.parse("wear://*/sankalpa/ledger_ack")).await()
+            try {
+                for (i in 0 until buffer.count) {
+                    val item = buffer[i]
+                    val dataMap = DataMapItem.fromDataItem(item).dataMap
+                    val ackJson = dataMap.getString("ackJson")
+                    if (!ackJson.isNullOrEmpty()) {
+                        return@withContext JSONObject(ackJson)
+                    }
+                }
+            } finally {
+                buffer.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "pullLedgerAckFromDataClient failed: ${e.message}")
+        }
+        null
+    }
+
+    /**
+     * Submits a locally queued LocalWatchEntry to the phone using its exact recorded timestamp,
+     * UUID clientRequestId, and UUID recordId.
+     */
+    suspend fun submitLocalEntry(entry: LocalWatchEntry): SubmissionResult = withContext(Dispatchers.IO) {
         val nodeId = getConnectedPhoneNode()
         if (nodeId == null) {
             return@withContext SubmissionResult(
@@ -320,37 +355,46 @@ class WearDataLayerClient(private val context: Context) {
                 breakdown = "",
                 isDuplicate = false,
                 errorCode = "PHONE_UNREACHABLE",
-                errorMessage = currentDiagnostics.lastErrorDetail ?: "Phone is disconnected."
+                errorMessage = "Phone is disconnected. Queued safely on watch."
             )
         }
 
         val payload = JSONObject().apply {
-            put("category", if (item.isPunya) "punya" else "papa")
-            put("typeId", item.id)
-            put("configVersion", configVersion)
-            put("timestamp", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }.format(java.util.Date()))
+            put("recordId", entry.recordId)
+            put("category", entry.category)
+            put("typeId", entry.typeId)
+            put("configVersion", entry.configVersion)
+            put("timestamp", entry.timestamp)
 
-            if (item.isPunya) {
-                if (item.calculationMethod == "repetition") {
-                    put("repetitions", value)
-                } else if (item.calculationMethod == "duration") {
-                    put("durationMinutes", value)
+            if (entry.category == "punya") {
+                if (entry.calculationMethod == "repetition") {
+                    put("repetitions", entry.quantityValue.toInt().coerceAtLeast(1))
+                } else if (entry.calculationMethod == "duration") {
+                    put("durationMinutes", entry.quantityValue.toInt().coerceAtLeast(1))
+                }
+                if (!entry.intensity.isNullOrEmpty()) {
+                    put("intensity", entry.intensity)
                 }
             } else {
-                put("quantity", value)
+                put("quantity", entry.quantityValue)
             }
         }
 
         val envelope = JSONObject().apply {
             put("protocolVersion", 1)
             put("messagePath", "/sankalpa/create_entry")
-            put("clientRequestId", clientRequestId)
+            put("clientRequestId", entry.clientRequestId)
             put("payload", payload)
         }
 
-        val responseJson = sendAndWaitForResponse(nodeId, "/sankalpa/create_entry", clientRequestId, envelope.toString(), timeoutMs = 8000)
+        val responseJson = sendAndWaitForResponse(
+            nodeId = nodeId,
+            path = "/sankalpa/create_entry",
+            requestId = entry.clientRequestId,
+            jsonBody = envelope.toString(),
+            timeoutMs = 8000
+        )
+
         if (responseJson == null) {
             return@withContext SubmissionResult(
                 success = false,
@@ -360,23 +404,29 @@ class WearDataLayerClient(private val context: Context) {
                 breakdown = "",
                 isDuplicate = false,
                 errorCode = "TIMEOUT",
-                errorMessage = "Request timed out waiting for phone. Is SANKALPA foregrounded?"
+                errorMessage = "Phone did not reply in time. Will retry automatically."
             )
         }
 
         try {
             val root = JSONObject(responseJson)
             val status = root.optString("status")
-
             if (status == "success") {
                 val p = root.optJSONObject("payload") ?: JSONObject()
+                val stageStr = p.optString("syncStage", SyncStage.PHONE_LEDGER_COMMITTED.name)
+                val stage = runCatching { SyncStage.valueOf(stageStr) }
+                    .getOrDefault(SyncStage.PHONE_LEDGER_COMMITTED)
+
                 return@withContext SubmissionResult(
                     success = true,
                     pointsAwarded = p.optDouble("pointsAwarded", 0.0),
                     resultingBalance = p.optDouble("resultingBalance", 0.0),
                     transactionId = p.optString("transactionId", ""),
                     breakdown = p.optString("breakdown", ""),
-                    isDuplicate = p.optBoolean("isDuplicate", false)
+                    isDuplicate = p.optBoolean("isDuplicate", false),
+                    persistedOnPhone = p.optBoolean("persistedOnPhone", true),
+                    syncStage = stage,
+                    deletedOnPhone = p.optBoolean("deletedOnPhone", false)
                 )
             } else {
                 val err = root.optJSONObject("error")
@@ -402,8 +452,49 @@ class WearDataLayerClient(private val context: Context) {
                 breakdown = "",
                 isDuplicate = false,
                 errorCode = "MALFORMED_RESPONSE",
-                errorMessage = "Invalid response received from phone: ${e.message}"
+                errorMessage = "Invalid response from phone: ${e.message}"
             )
+        }
+    }
+
+    /**
+     * Queries the phone's native inbox for the final commit/rejection/deletion status
+     * of entries previously acknowledged as PHONE_INBOX_STORED.
+     */
+    suspend fun reconcileStatus(clientRequestIds: List<String>): JSONObject? = withContext(Dispatchers.IO) {
+        if (clientRequestIds.isEmpty()) return@withContext null
+        val nodeId = getConnectedPhoneNode() ?: return@withContext null
+        val requestId = "rec_" + System.currentTimeMillis()
+        val idArray = JSONArray().apply {
+            clientRequestIds.forEach { put(it) }
+        }
+        val req = JSONObject().apply {
+            put("protocolVersion", 1)
+            put("messagePath", "/sankalpa/reconcile_status")
+            put("clientRequestId", requestId)
+            put("payload", JSONObject().apply {
+                put("clientRequestIds", idArray)
+            })
+        }
+
+        val resp = sendAndWaitForResponse(
+            nodeId = nodeId,
+            path = "/sankalpa/reconcile_status",
+            requestId = requestId,
+            jsonBody = req.toString(),
+            timeoutMs = 6000
+        ) ?: return@withContext null
+
+        return@withContext try {
+            val root = JSONObject(resp)
+            if (root.optString("status") == "success") {
+                root.optJSONObject("payload")
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing reconcile_status response", e)
+            null
         }
     }
 
@@ -420,7 +511,6 @@ class WearDataLayerClient(private val context: Context) {
         return try {
             val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
             messageClient.sendMessage(nodeId, path, bytes).await()
-
             withTimeoutOrNull(timeoutMs) {
                 deferred.await()
             }

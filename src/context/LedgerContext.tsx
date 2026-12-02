@@ -360,14 +360,31 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     init();
   }, []);
 
-  // Sync settings with watch bridge service
+  // Sync settings with watch bridge service & drain any offline watch entries buffered in native SQLite
   useEffect(() => {
     watchBridgeService.initNativeListener();
   }, []);
 
   useEffect(() => {
+    if (isLoading) return;
     watchBridgeService.updateSettings(settings);
-  }, [settings]);
+    void watchBridgeService.drainPendingNativeEntries();
+  }, [settings, isLoading]);
+
+  useEffect(() => {
+    if (isLoading) return;
+    const handleForeground = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void watchBridgeService.drainPendingNativeEntries();
+      }
+    };
+    window.addEventListener('focus', handleForeground);
+    document.addEventListener('visibilitychange', handleForeground);
+    return () => {
+      window.removeEventListener('focus', handleForeground);
+      document.removeEventListener('visibilitychange', handleForeground);
+    };
+  }, [isLoading]);
 
   // Handle watch entries saved directly through watch bridge
   useEffect(() => {
@@ -666,6 +683,24 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
 
+    if (oldAct.clientRequestId && updatedTx) {
+      const nextTxs = transactions.map((t, i) => (i === txIndex ? updatedTx! : t));
+      void watchBridgeService.reconcilePhoneLedgerChanges({
+        latestBalance: calculateLedgerBalance(nextTxs),
+        committedReceipts: [
+          {
+            clientRequestId: oldAct.clientRequestId,
+            recordId: updatedAct.id,
+            transactionId: updatedTx.id,
+            pointsAwarded: updatedTx.points,
+            resultingBalance: calculateLedgerBalance(nextTxs),
+            breakdown: updatedTx.notes,
+            updatedAt: now,
+          },
+        ],
+      });
+    }
+
     showToast('Activity record updated');
     return { success: true };
   };
@@ -676,13 +711,24 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const previousActs = [...activities];
     const previousTxs = [...transactions];
+    const nextTxs =
+      reverseTransactionToo && act.transactionId
+        ? previousTxs.filter((t) => t.id !== act.transactionId)
+        : previousTxs;
 
     await deleteFromStore(STORES.ACTIVITIES, id);
     setActivities((prev) => sortByTimestampDesc(prev.filter((a) => a.id !== id)));
 
     if (reverseTransactionToo && act.transactionId) {
       await deleteFromStore(STORES.TRANSACTIONS, act.transactionId);
-      setTransactions((prev) => sortByTimestampDesc(prev.filter((t) => t.id !== act.transactionId)));
+      setTransactions(sortByTimestampDesc(nextTxs));
+    }
+
+    if (act.clientRequestId) {
+      void watchBridgeService.reconcilePhoneLedgerChanges({
+        latestBalance: calculateLedgerBalance(nextTxs),
+        deletedClientRequestIds: [act.clientRequestId],
+      });
     }
 
     showToast(`Deleted ${act.typeName}`, {
@@ -877,6 +923,24 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
 
+    if (existing.clientRequestId && updatedTx) {
+      const nextTxs = transactions.map((t, i) => (i === txIndex ? updatedTx! : t));
+      void watchBridgeService.reconcilePhoneLedgerChanges({
+        latestBalance: calculateLedgerBalance(nextTxs),
+        committedReceipts: [
+          {
+            clientRequestId: existing.clientRequestId,
+            recordId: merged.id,
+            transactionId: updatedTx.id,
+            pointsAwarded: updatedTx.points,
+            resultingBalance: calculateLedgerBalance(nextTxs),
+            breakdown: updatedTx.notes,
+            updatedAt: now,
+          },
+        ],
+      });
+    }
+
     showToast('Consumption record updated');
     return { success: true };
   };
@@ -887,13 +951,23 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const previousCons = [...consumptions];
     const previousTxs = [...transactions];
+    const nextTxs = target.transactionId
+      ? previousTxs.filter((t) => t.id !== target.transactionId)
+      : previousTxs;
 
     await deleteFromStore(STORES.CONSUMPTIONS, id);
     setConsumptions((prev) => sortByTimestampDesc(prev.filter((c) => c.id !== id)));
 
     if (target.transactionId) {
       await deleteFromStore(STORES.TRANSACTIONS, target.transactionId);
-      setTransactions((prev) => sortByTimestampDesc(prev.filter((t) => t.id !== target.transactionId)));
+      setTransactions(sortByTimestampDesc(nextTxs));
+    }
+
+    if (target.clientRequestId) {
+      void watchBridgeService.reconcilePhoneLedgerChanges({
+        latestBalance: calculateLedgerBalance(nextTxs),
+        deletedClientRequestIds: [target.clientRequestId],
+      });
     }
 
     showToast(`Removed ${target.typeName} log`, {
@@ -974,8 +1048,16 @@ export const LedgerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!target) return;
 
     const previousTxs = [...transactions];
+    const nextTxs = previousTxs.filter((t) => t.id !== id);
     await deleteFromStore(STORES.TRANSACTIONS, id);
-    setTransactions((prev) => sortByTimestampDesc(prev.filter((t) => t.id !== id)));
+    setTransactions(sortByTimestampDesc(nextTxs));
+
+    if (target.clientRequestId) {
+      void watchBridgeService.reconcilePhoneLedgerChanges({
+        latestBalance: calculateLedgerBalance(nextTxs),
+        deletedClientRequestIds: [target.clientRequestId],
+      });
+    }
 
     showToast(`Deleted transaction #${target.id.slice(0, 8)}`, {
       undoAction: async () => {
